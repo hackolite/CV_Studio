@@ -30,6 +30,7 @@ the node's own type / title are used.
 import json
 import logging
 import threading
+import time
 
 import requests
 import dearpygui.dearpygui as dpg
@@ -158,8 +159,21 @@ class Node(BaseNode):
     node_label = 'Ntfy'
     node_tag = 'Ntfy'
 
+    # Title bar blinks white while an action is active (same look as the
+    # trigger nodes, e.g. ObjDetCount).
+    WHITE_COLOR = (255, 255, 255, 255)
+    TEXT_COLOR_BLACK = (0, 0, 0, 255)
+    BLINK_CYCLE_DURATION = 1.0
+    WHITE_PHASE_DURATION = 0.5
+    MIN_BLINK_DURATION = 3.0
+
     def __init__(self):
         self._opencv_setting_dict = {}
+        self._white_theme = None
+        self._original_theme = None
+        self._blink_active = False
+        self._blink_start = None
+        self._blink_last_active = 0.0
         self._last_output = {}
         self._last_sent_key = None
         self._previous_bool = False
@@ -285,7 +299,54 @@ class Node(BaseNode):
             ):
                 dpg.add_text(tag=tag_out_val, default_value='JSON Output')
 
+        self._create_white_theme()
         return self
+
+    def _create_white_theme(self):
+        try:
+            with dpg.theme() as white_theme:
+                with dpg.theme_component(dpg.mvNode):
+                    for col in (dpg.mvNodeCol_TitleBar, dpg.mvNodeCol_TitleBarHovered,
+                                dpg.mvNodeCol_TitleBarSelected):
+                        dpg.add_theme_color(col, self.WHITE_COLOR,
+                                            category=dpg.mvThemeCat_Nodes)
+                    dpg.add_theme_color(dpg.mvThemeCol_Text, self.TEXT_COLOR_BLACK,
+                                        category=dpg.mvThemeCat_Core)
+            self._white_theme = white_theme
+        except (SystemError, AttributeError):
+            self._white_theme = None
+
+    def _bind_theme(self, theme):
+        try:
+            dpg.bind_item_theme(self.tag_node_name, theme)
+        except (SystemError, AttributeError):
+            pass
+
+    def _handle_blink(self, active, now=None):
+        """Blink the title bar white/original while an action is active.
+
+        A boolean trigger activates the node for a single tick, so blinking
+        is held for ``MIN_BLINK_DURATION`` after the last active tick.
+        """
+        now = time.time() if now is None else now
+        if active:
+            if not self._blink_active:
+                self._blink_active = True
+                self._blink_start = now
+                if self._original_theme is None:
+                    try:
+                        self._original_theme = dpg.get_item_theme(self.tag_node_name)
+                    except (SystemError, AttributeError):
+                        self._original_theme = None
+            self._blink_last_active = now
+        elif self._blink_active and now - self._blink_last_active >= self.MIN_BLINK_DURATION:
+            self._blink_active = False
+            self._blink_start = None
+            self._bind_theme(self._original_theme)
+        if self._blink_active:
+            phase = (now - self._blink_start) % self.BLINK_CYCLE_DURATION
+            self._bind_theme(self._white_theme if phase < self.WHITE_PHASE_DURATION
+                             else self._original_theme)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -366,6 +427,7 @@ class Node(BaseNode):
                 break
 
         action = self._extract_action(data)
+        self._handle_blink(bool(action))
         if action:
             sent = self.send(action)
             self._last_output = dict(action, sent=sent)
