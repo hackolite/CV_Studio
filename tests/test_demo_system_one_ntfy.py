@@ -75,8 +75,8 @@ class TestDemoNodePeriod:
 def _agent():
     agent = agent_mod.Node()
     agent.tag_node_name = '2:SystemOneAgent'
-    for name in ('policy', 'checkpoint', 'threshold', 'cooldown', 'summary',
-                 'status', 'load_btn', 'json_input', 'tools'):
+    for name in ('policy', 'checkpoint', 'threshold', 'min_role', 'second_role',
+                 'cooldown', 'summary', 'status', 'load_btn', 'json_input', 'tools'):
         setattr(agent, f'_tag_{name}', f'2:SystemOneAgent:{name}')
     return agent
 
@@ -90,12 +90,15 @@ def _wait_for(predicate, timeout=2.0):
 
 
 class FakeLaya:
-    """Stands in for a loaded laya agent: same ``predict(state, questions)`` contract."""
+    """Stands in for a loaded laya agent: same ``predict(state, questions)`` contract.
 
-    def __init__(self, role_probs=None, priority='default', severity_probs=None):
+    ``act`` is P(true) of the global noul; ``role_probs`` the choice
+    distribution over the wired roles (missing roles share what is left).
+    """
+
+    def __init__(self, act=0.9, role_probs=None):
+        self.act = act
         self.role_probs = role_probs or {}
-        self.priority = priority
-        self.severity_probs = severity_probs or {'0': 0.7, '1': 0.2, '2': 0.1, '3': 0.0}
         self.calls = []
 
     def predict(self, state, questions):
@@ -103,20 +106,21 @@ class FakeLaya:
         answers = {}
         for qid, q in questions.items():
             if q['type'] == 'noul':
-                p = self.role_probs.get(qid[len(agent_mod.QID_ROLE_PREFIX):], 0.1)
+                p = self.act
                 answers[qid] = {'type': 'noul', 'noul': p, 'confidence': max(p, 1 - p),
                                 'answer_confidence': max(p, 1 - p), 'action': {}}
             elif q['type'] == 'choice':
-                probs = {k: 0.05 for k in q['criteria']}
-                probs[self.priority] = 0.85
-                answers[qid] = {'type': 'choice', 'choice': self.priority, 'probabilities': probs,
-                                'confidence': 0.8, 'answer_confidence': 0.8, 'action': {}}
+                labels = list(q['criteria'])
+                known = {k: self.role_probs.get(k) for k in labels if k in self.role_probs}
+                rest = [k for k in labels if k not in known]
+                left = max(0.0, 1.0 - sum(known.values()))
+                probs = dict(known, **{k: left / len(rest) for k in rest}) if rest else known
+                best = max(probs, key=probs.get)
+                answers[qid] = {'type': 'choice', 'choice': best, 'probabilities': probs,
+                                'confidence': probs[best], 'answer_confidence': probs[best],
+                                'action': {}}
             else:
-                score = sum(int(k) * v for k, v in self.severity_probs.items())
-                answers[qid] = {'type': 'score', 'score': round(score, 4),
-                                'legend': {str(i): c for i, c in enumerate(q['criteria'])},
-                                'probabilities': self.severity_probs,
-                                'confidence': 0.6, 'answer_confidence': 0.6, 'action': {}}
+                raise AssertionError(f'unexpected question type {q["type"]!r}')
         return {'model': 'laya-rl-agent', 'answers': answers, 'usage': {'truncated': False}}
 
 
@@ -166,64 +170,89 @@ class TestState:
 
 
 class TestQuestions:
-    def test_questions_follow_wired_roles(self):
+    def test_one_global_noul_and_a_choice_over_wired_roles(self):
         tools = [{'tool_name': 'Ntfy', 'role': 'Pompiers '}, {'tool_name': 'Ntfy', 'role': 'mairie'},
                  {'tool_name': 'Ntfy', 'role': 'mairie'}, {'tool_name': 'Text2Speech'}, 'junk']
         questions, roles = agent_mod.build_questions(tools)
         assert roles == ['pompiers', 'mairie', 'Text2Speech']
-        assert set(questions) == {'notify_pompiers', 'notify_mairie', 'notify_Text2Speech',
-                                  'priority', 'severity'}
-        q = questions['notify_pompiers']
-        assert q['type'] == 'noul' and 'pompiers' in q['instructions']
-        assert set(q['criteria']) == {'true', 'false'}
-        assert questions['priority']['type'] == 'choice'
-        assert list(questions['priority']['criteria']) == ['low', 'default', 'high', 'urgent']
-        assert questions['severity']['type'] == 'score'
-        assert len(questions['severity']['criteria']) == 4
+        assert list(questions) == ['act', 'role']
+        assert questions['act']['type'] == 'noul'
+        assert set(questions['act']['criteria']) == {'true', 'false'}
+        assert questions['role']['type'] == 'choice'
+        assert list(questions['role']['criteria']) == ['pompiers', 'mairie', 'Text2Speech']
+        assert 'pompiers' in questions['role']['criteria']['pompiers']
         text = json.dumps(questions).lower()
-        for domain in ('temperature', 'decibel', 'pollution', 'lux', 'air quality'):
-            assert domain not in text
+        for forbidden in ('temperature', 'decibel', 'pollution', 'lux', 'air quality',
+                          'priority', 'severity', 'urgent'):
+            assert forbidden not in text, forbidden
+
+    def test_single_role_asks_no_choice(self):
+        questions, roles = agent_mod.build_questions([{'tool_name': 'Ntfy', 'role': 'mairie'}])
+        assert roles == ['mairie'] and list(questions) == ['act']
 
     def test_no_wired_action_gives_no_role(self):
         questions, roles = agent_mod.build_questions([])
-        assert roles == [] and set(questions) == {'priority', 'severity'}
+        assert roles == [] and list(questions) == ['act']
+
+    def test_empty_role_falls_back_to_tool_name(self):
+        questions, roles = agent_mod.build_questions(
+            [{'tool_name': 'Ntfy', 'role': ''}, {'tool_name': 'Ntfy', 'role': 'police'}])
+        assert roles == ['Ntfy', 'police']
+        assert set(questions['role']['criteria']) == {'Ntfy', 'police'}
 
 
 class TestDecide:
-    def _run(self, probs, threshold, priority='high'):
-        fake = FakeLaya(role_probs=probs, priority=priority)
+    def _run(self, act, probs, threshold=0.5, min_role=0.0, second=1.0):
+        fake = FakeLaya(act=act, role_probs=probs)
         questions, roles = agent_mod.build_questions(
             [{'tool_name': 'Ntfy', 'role': r} for r in probs])
         result = fake.predict({'summary': 'x'}, questions)
-        return agent_mod.decide(result, roles, {'temp1_celsius': 70.0}, threshold, 'laya')
+        return agent_mod.decide(result, roles, {'temp1_celsius': 70.0}, threshold, 'laya',
+                                min_role, second)
 
-    def test_threshold_gates_roles(self):
-        out = self._run({'pompiers': 0.81, 'mairie': 0.49}, 0.5)
-        assert set(out['actions']) == {'pompiers'}
-        assert out['BOOL'] is True and out['decision']['notify'] is True
-        assert out['decision']['roles'] == {'pompiers': 0.81, 'mairie': 0.49}
-        assert out['actions']['pompiers']['type'] == 'high'
-        assert out['actions']['pompiers']['message'].startswith('temp1_celsius=70 | P=0.81')
+    def test_noul_above_threshold_notifies_most_probable_role_only(self):
+        out = self._run(0.85, {'pompiers': 0.7, 'police': 0.2, 'mairie': 0.1})
+        assert list(out['actions']) == ['pompiers']
+        assert out['BOOL'] is True
+        assert out['decision']['act'] == 0.85
+        assert out['decision']['roles'] == {'pompiers': 0.7, 'police': 0.2, 'mairie': 0.1}
+        assert out['decision']['notified'] == ['pompiers']
+        assert 'type' not in out['actions']['pompiers']   # priority owned by the Ntfy node
+        assert out['actions']['pompiers']['message'] == \
+            'temp1_celsius=70 | act P=0.85 | role P=0.70'
         assert out['agent'] == {'type': 'SystemOneAgent', 'policy': 'laya', 'checkpoint': 'laya'}
+        assert agent_mod.format_decision(out) == \
+            'act 0.85 | pompiers 0.70, police 0.20, mairie 0.10 -> pompiers'
 
-    def test_nothing_above_threshold_sends_nothing(self):
-        out = self._run({'pompiers': 0.3, 'mairie': 0.2}, 0.5)
+    def test_noul_below_threshold_sends_nothing(self):
+        out = self._run(0.49, {'pompiers': 0.9, 'mairie': 0.1})
         assert out['actions'] == {} and out['BOOL'] is False
-        assert out['decision']['notify'] is False
-        assert out['decision']['priority'] == 'high'  # still reported
+        assert out['decision']['roles'] == {'pompiers': 0.9, 'mairie': 0.1}  # still reported
+        assert agent_mod.format_decision(out).endswith('-> nothing')
 
-    def test_priority_is_choice_argmax(self):
-        out = self._run({'police': 0.9}, 0.5, priority='urgent')
-        assert out['actions']['police']['type'] == 'urgent'
-        assert out['decision']['priority_probabilities']['urgent'] == 0.85
-        assert abs(out['decision']['severity'] - 0.4) < 1e-6
+    def test_single_role_is_the_recipient(self):
+        out = self._run(0.6, {'mairie': 1.0})
+        assert list(out['actions']) == ['mairie']
+        assert out['actions']['mairie']['message'] == 'temp1_celsius=70 | act P=0.60'
+
+    def test_min_role_confidence_blocks_weak_argmax(self):
+        probs = {'pompiers': 0.4, 'police': 0.35, 'mairie': 0.25}
+        assert self._run(0.9, probs, min_role=0.5)['BOOL'] is False
+        assert list(self._run(0.9, probs, min_role=0.4)['actions']) == ['pompiers']
+
+    def test_second_role_threshold(self):
+        probs = {'pompiers': 0.5, 'police': 0.4, 'mairie': 0.1}
+        assert list(self._run(0.9, probs, second=0.4)['actions']) == ['pompiers', 'police']
+        assert list(self._run(0.9, probs, second=0.45)['actions']) == ['pompiers']
+        assert list(self._run(0.9, probs, second=1.0)['actions']) == ['pompiers']
 
     def test_malformed_result_raises(self):
         with pytest.raises(ValueError):
             agent_mod.decide({'answers': {}}, ['pompiers'], {}, 0.5, 'laya')
         with pytest.raises(ValueError):
-            agent_mod.decide({'answers': {'priority': {'type': 'choice', 'choice': 'weird'}}},
-                             [], {}, 0.5, 'laya')
+            agent_mod.decide({'answers': {'act': {'type': 'noul', 'noul': 0.9},
+                                          'role': {'type': 'choice', 'choice': 'a'}}},
+                             ['a', 'b'], {}, 0.5, 'laya')
         with pytest.raises(ValueError):
             agent_mod.decide('not a dict', [], {}, 0.5, 'laya')
 
@@ -329,7 +358,7 @@ class TestInference:
 
     def test_skips_inference_when_inputs_unchanged(self):
         agent = _agent()
-        fake = FakeLaya({'mairie': 0.7})
+        fake = FakeLaya(act=0.7)
         _load_fake(agent, fake)
         agent._read_cooldown = lambda: 0
         out = self._cycle(agent, self._results(agent, ['mairie'], {'t': 12, 'timestamp': 1}))
@@ -341,7 +370,7 @@ class TestInference:
         state, questions = fake.calls[1]
         assert state['readings']['t'] == {'value': 17.0, 'previous': 12.0, 'change': 5.0,
                                           'trend': 'rising'}
-        assert set(questions) == {'notify_mairie', 'priority', 'severity'}
+        assert list(questions) == ['act']
 
     def test_predict_exception_shows_status_no_crash(self):
         agent = _agent()
@@ -358,7 +387,7 @@ class TestInference:
     def test_malformed_answer_shows_status(self):
         agent = _agent()
         fake = FakeLaya()
-        fake.predict = MagicMock(return_value={'answers': {'priority': {'type': 'choice'}}})
+        fake.predict = MagicMock(return_value={'answers': {'act': {'type': 'choice'}}})
         statuses = []
         agent._set_status = statuses.append
         _load_fake(agent, fake)
@@ -368,9 +397,27 @@ class TestInference:
     def test_without_wired_action_no_predict(self):
         agent = _agent()
         fake = FakeLaya()
+        statuses = []
+        agent._set_status = statuses.append
         _load_fake(agent, fake)
         assert self._cycle(agent, self._results(agent, [], {'t': 1})) == {}
         assert fake.calls == []
+        assert 'no action node connected' in statuses[-1]
+
+    def test_new_sliders_read_from_widgets_and_persisted(self):
+        agent = _agent()
+        agent._widget = lambda tag, fallback: {
+            agent._tag_threshold: 0.3, agent._tag_min_role: 0.45,
+            agent._tag_second_role: 0.4}.get(tag, fallback)
+        fake = FakeLaya(act=0.35, role_probs={'pompiers': 0.5, 'police': 0.4})
+        _load_fake(agent, fake)
+        out = self._cycle(agent, self._results(agent, ['pompiers', 'police'], {'t': 1}))
+        assert out['decision']['threshold'] == 0.3
+        assert out['decision']['min_role_confidence'] == 0.45
+        assert out['decision']['second_role_threshold'] == 0.4
+        assert list(out['actions']) == ['pompiers', 'police']
+        settings = agent.get_setting_dict(2)
+        assert agent._tag_min_role in settings and agent._tag_second_role in settings
 
 
 # ----------------------------------------------------------------------
@@ -453,11 +500,67 @@ class TestNtfyNodeSend:
 # ----------------------------------------------------------------------
 
 class TestChain:
-    def test_demo_to_agent_to_ntfy(self):
+    def test_demo_to_agent_to_two_ntfy(self):
         demo = node_demo.Node()
         demo.tag_node_name = '1:Demo'
         demo._read_controls = lambda: (1.0, 0.0, 'temp1_celsius', 70)
 
+        agent = _agent()
+        agent._read_cooldown = lambda: 1
+
+        def ntfy(key, role, ntfy_type):
+            n = node_ntfy.Node()
+            n.tag_node_name = key
+            n._tag_role = key + ':RoleValue'
+            n._tag_type = key + ':TypeValue'
+            n._get_widget = lambda tag, fallback, _n=n: (
+                role if tag == _n._tag_role else ntfy_type if tag == _n._tag_type else fallback)
+            return n
+
+        mairie = ntfy('3:Ntfy', 'mairie', 'low')
+        pompiers = ntfy('4:Ntfy', 'pompiers', 'urgent')
+
+        class Results(dict):
+            pass
+
+        links_agent = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
+        links_mairie = [('2:SystemOneAgent:JSON:Output01', '3:Ntfy:JSON:Input01')]
+        links_pompiers = [('2:SystemOneAgent:JSON:Output01', '4:Ntfy:JSON:Input01')]
+        instances = {'1:Demo': demo, '2:SystemOneAgent': agent,
+                     '3:Ntfy': mairie, '4:Ntfy': pompiers}
+        fake = FakeLaya(act=0.92, role_probs={'pompiers': 0.8, 'mairie': 0.2})
+
+        def step(now):
+            results = Results()
+            results._node_instances = instances
+            results._node_link_list = [list(l) for l in
+                                       links_agent + links_mairie + links_pompiers]
+            with patch.object(node_demo.time, 'time', return_value=now):
+                results['1:Demo'] = demo.update(1, [], {}, results, {})['json']
+            results['2:SystemOneAgent'] = agent.update(2, links_agent, {}, results, {})['json']
+            return (mairie.update(3, links_mairie, {}, results, {})['json'],
+                    pompiers.update(4, links_pompiers, {}, results, {})['json'])
+
+        with patch.object(node_ntfy, '_post_worker') as post_worker:
+            assert step(0.0) == ({'enabled': False}, {'enabled': False})  # not loaded
+            _load_fake(agent, fake)
+            step(1.0)                                 # load acknowledged, predict started
+            agent._thread.join(timeout=2)
+            out_mairie, out_pompiers = step(1.1)      # answers consumed, dispatched
+            _wait_for(lambda: post_worker.call_count == 1)
+
+        state, questions = fake.calls[0]
+        assert state['readings']['temp1_celsius']['value'] == 70.0
+        assert list(questions) == ['act', 'role']
+        assert set(questions['role']['criteria']) == {'mairie', 'pompiers'}
+        assert out_mairie == {'enabled': False}
+        assert out_pompiers['sent'] is True
+        url, headers, body, _ = post_worker.call_args[0]
+        assert headers['Priority'] == 'urgent'        # configured on the Ntfy node
+        text = body.decode('utf-8')
+        assert 'temp1_celsius=70' in text and 'act P=0.92' in text and 'role P=0.80' in text
+
+    def test_chain_below_threshold_posts_nothing(self):
         agent = _agent()
         agent._read_cooldown = lambda: 1
         ntfy = node_ntfy.Node()
@@ -467,33 +570,22 @@ class TestChain:
 
         class Results(dict):
             pass
-
         links_agent = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
         links_ntfy = [('2:SystemOneAgent:JSON:Output01', '3:Ntfy:JSON:Input01')]
-        instances = {'1:Demo': demo, '2:SystemOneAgent': agent, '3:Ntfy': ntfy}
-        fake = FakeLaya({'pompiers': 0.92}, priority='urgent')
 
-        def step(now):
+        def step():
             results = Results()
-            results._node_instances = instances
+            results._node_instances = {'2:SystemOneAgent': agent, '3:Ntfy': ntfy}
             results._node_link_list = [list(l) for l in links_agent + links_ntfy]
-            with patch.object(node_demo.time, 'time', return_value=now):
-                results['1:Demo'] = demo.update(1, [], {}, results, {})['json']
+            results['1:Demo'] = {'temp1_celsius': 12, 'variable': 'temp1_celsius'}
             results['2:SystemOneAgent'] = agent.update(2, links_agent, {}, results, {})['json']
             return ntfy.update(3, links_ntfy, {}, results, {})['json']
 
         with patch.object(node_ntfy, '_post_worker') as post_worker:
-            assert step(0.0) == {'enabled': False}   # not loaded: agent silent
-            _load_fake(agent, fake)
-            step(1.0)                                 # load acknowledged, predict started
+            _load_fake(agent, FakeLaya(act=0.2))
+            step()
             agent._thread.join(timeout=2)
-            out = step(1.1)                           # answers consumed, dispatched
-            _wait_for(lambda: post_worker.call_count == 1)
-
-        state, questions = fake.calls[0]
-        assert state['readings']['temp1_celsius']['value'] == 70.0
-        assert 'notify_pompiers' in questions
-        assert out['sent'] is True and out['type'] == 'urgent'
-        url, headers, body, _ = post_worker.call_args[0]
-        assert headers['Priority'] == 'urgent'
-        assert 'temp1_celsius=70' in body.decode('utf-8') and 'P=0.92' in body.decode('utf-8')
+            out = step()
+            assert out == {'enabled': False}
+            assert agent._last_output['BOOL'] is False
+            assert post_worker.call_count == 0

@@ -51,60 +51,72 @@ niveau du module : **Reload** ne recharge pas un checkpoint déjà résident).
 | Policy          | `laya` (seule policy pour l'instant)                                  |
 | Checkpoint      | `laya` (anglais), `laya-typed-decisions`, `laya-multilingual`         |
 | Load / Reload / Unload | Charge le modèle dans un thread ; agent inactif tant que rien n'est chargé |
-| Threshold       | Seuil de décision 0–1 (défaut 0.5) : un rôle est notifié si P(true) ≥ seuil |
+| Threshold       | Seuil 0–1 (défaut 0.5) sur P(agir) : en dessous, rien n'est envoyé   |
+| Min role confidence | 0–1 (défaut 0.0) : rien n'est envoyé si le rôle le plus probable est sous cette valeur |
+| Second role threshold | 0–1 (défaut 1.0 = désactivé) : le deuxième rôle est aussi notifié si sa probabilité atteint cette valeur |
 | Cooldown (s)    | Intervalle minimum entre deux inférences (≥ 1 s)                      |
 | - / + Input     | Ajoute ou retire une entrée JSON (nœuds Demo ou autres capteurs)      |
 | Actions         | Rôles des nœuds Ntfy branchés en sortie, découverts automatiquement   |
 | Status          | Chargement, erreurs, latence de la dernière inférence                 |
-| JsonInput / Decision | Entrées agrégées ; probabilités par rôle et priorité choisie     |
+| JsonInput / Decision | Entrées agrégées ; `act 0.85 \| pompiers 0.70, police 0.20, mairie 0.10 -> pompiers` |
 
 Les trois checkpoints sont des alias du SDK (`laya.load('laya-typed-decisions')`
 résout lui-même le sous-dossier `typed-decisions` du dépôt HF). L'état
 « chargé » est persisté dans les settings : au rechargement du projet le nœud
 relance un Load automatiquement.
 
-### Fonctionnement : State → Questions → Probabilités → Seuil
+### Fonctionnement : State → noul (agir ?) → choice (qui ?) → Ntfy
 
 1. **State** — le JSON brut des nœuds Input branchés, complété par variable
    avec la valeur précédente (dernière inférence) et la variation
    (`previous`, `change`, `trend`), car un encodeur lit mal un nombre isolé.
    Les entrées sont validées en amont (champs présents, valeurs numériques) :
    Laya ne signale pas les entrées illisibles.
-2. **Questions** — générées dynamiquement à partir des nœuds d'action
-   branchés, sans rien de spécifique à un domaine :
-   - une question `noul` par rôle Ntfy (champ **Role**, ou `tool_name` si vide)
-     — *Should <role> be notified given these readings?* ;
-   - une question `choice` pour la priorité ntfy (`low` / `default` / `high` /
-     `urgent`, chacune décrite) ;
-   - une question `score` de gravité globale (grille ordinale à 4 niveaux).
+2. **Questions** — générées dynamiquement, sans rien de spécifique à un
+   domaine (aucun seuil, aucun nom de variable codé en dur) :
+   - **noul = agir ou non.** Une seule question globale — *Does this sensor
+     data describe a situation that requires notifying someone?* — qui
+     renvoie P(true) ;
+   - **choice = qui prévenir.** Une seule question dont les options sont les
+     rôles des nœuds Ntfy branchés (champ **Role**, ou `tool_name` si vide),
+     chacune décrite à partir du nom du rôle. Posée seulement s'il y a au
+     moins deux rôles distincts ; avec un seul rôle il est le destinataire ;
+     sans aucun rôle, rien n'est envoyé et le Status affiche
+     `no action node connected`.
 3. **Inférence** — à chaque Cooldown, dans un thread, et seulement si les
    valeurs ont changé depuis la dernière inférence :
    `result = agent.predict(state, questions)`, puis lecture de
-   `result["answers"][id]["noul" | "choice" | "score"]`, des `probabilities`
-   et de la `confidence`.
-4. **Décision** — un rôle est retenu si `P(true) ≥ Threshold`. La priorité est
-   l'argmax du `choice`. Le message est un texte court construit à partir des
-   variables et des probabilités (aucune génération). Si aucun rôle ne passe
-   le seuil, `actions` est vide et `BOOL` vaut `false` : rien n'est envoyé.
+   `answers["act"]["noul"]` et `answers["role"]["probabilities"]`.
+4. **Décision** — si `P(agir) ≥ Threshold`, le rôle le plus probable est
+   notifié, à condition que sa probabilité atteigne **Min role confidence** ;
+   le deuxième rôle l'est aussi si sa probabilité atteint **Second role
+   threshold**. Sinon `actions` est vide et `BOOL` vaut `false`.
+5. **Priorité** — elle n'est **pas devinée** : l'agent n'émet pas de `type`,
+   le nœud Ntfy applique le **Type** configuré dans ses propres contrôles.
+   Le message reste un texte court construit à partir des variables et des
+   probabilités (aucune génération).
 
 Exemple de sortie (Super JSON, inchangé pour le nœud Ntfy) :
 
 ```json
 {"agent": {"type": "SystemOneAgent", "policy": "laya", "checkpoint": "laya"},
- "decision": {"notify": true, "priority": "high",
-              "priority_probabilities": {"low": 0.05, "default": 0.2, "high": 0.6, "urgent": 0.15},
-              "severity": 2.1, "severity_probabilities": {"0": 0.05, "1": 0.15, "2": 0.45, "3": 0.35},
-              "threshold": 0.5,
-              "roles": {"mairie": 0.31, "pompiers": 0.82},
-              "confidence": {"mairie": 0.62, "pompiers": 0.9}},
- "actions": {"pompiers": {"enabled": true, "type": "high", "title": "HIGH · pompiers",
-                          "message": "temp1_celsius=17 | P=0.82 | severity 2.1/3",
-                          "probability": 0.82}},
+ "decision": {"act": 0.85, "threshold": 0.5,
+              "roles": {"pompiers": 0.7, "police": 0.2, "mairie": 0.1},
+              "notified": ["pompiers"],
+              "min_role_confidence": 0.0, "second_role_threshold": 1.0,
+              "confidence": {"act": 0.85, "role": 0.7}},
+ "actions": {"pompiers": {"enabled": true, "title": "pompiers",
+                          "message": "temp1_celsius=17 | act P=0.85 | role P=0.70",
+                          "probability": 0.7}},
  "BOOL": true}
 ```
 
 ### Limites
 
+- **Un seul destinataire principal** : un `choice` répartit une probabilité
+  totale de 1 entre les rôles, il ne désigne qu'un gagnant. Un cas
+  « pompiers **et** police » n'est possible qu'avec le slider **Second role
+  threshold** (ex. 0.3 : le deuxième rôle est notifié s'il atteint 30 %).
 - Laya **n'est pas un moteur zero-shot** : il a été entraîné sur des familles
   de décisions données ; sur des capteurs et des rôles qu'il n'a jamais vus,
   ses probabilités peuvent être arbitraires.
@@ -130,6 +142,8 @@ iOS « ntfy » abonnée au topic).
 | Title    | Titre par défaut de la notification                               |
 
 Le nœud lit `actions.<role>` du Super JSON (`actions.Ntfy` si le rôle est
-vide ; le `type` choisi par l'agent prime sur celui du nœud) et n'envoie une notification que lorsque son contenu change.
+vide) et n'envoie une notification que lorsque son contenu change. La
+priorité envoyée est le **Type** du nœud (SystemOneAgent n'en impose pas ;
+un `type` présent dans l'action, venant d'un autre agent, serait appliqué).
 Il accepte aussi un JSON `{"BOOL": true}` d'un nœud trigger (envoi sur front
 montant avec le type et le titre du nœud).
