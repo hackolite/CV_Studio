@@ -69,33 +69,42 @@ class TestDemoNodePeriod:
 
 
 # ----------------------------------------------------------------------
-# SystemOneAgent (LLM persona, no rules)
+# SystemOneAgent (local LLM persona, no rules)
 # ----------------------------------------------------------------------
 
 def _agent():
     agent = agent_mod.Node()
     agent.tag_node_name = '2:SystemOneAgent'
-    for name in ('policy', 'cooldown', 'apikey', 'model', 'prompt', 'description',
-                 'summary', 'status', 'provider', 'load_btn', 'json_input', 'tools'):
+    for name in ('policy', 'cooldown', 'backend', 'model', 'server', 'summary',
+                 'status', 'load_btn', 'json_input', 'tools'):
         setattr(agent, f'_tag_{name}', f'2:SystemOneAgent:{name}')
     return agent
 
 
+def _wait_for(predicate, timeout=2.0):
+    import time as _time
+    deadline = _time.time() + timeout
+    while not predicate() and _time.time() < deadline:
+        _time.sleep(0.01)
+    assert predicate()
+
+
 class TestLayaPrompt:
-    def test_persona_has_no_hardcoded_thresholds(self):
+    def test_no_cloud_provider_and_no_hardcoded_thresholds(self):
         source = open(agent_mod.__file__, encoding='utf-8').read()
         assert 'LAYA_RULES' not in source
+        assert 'node_ambiance_agent' not in source
+        assert 'api_key' not in source.lower().replace('apikey', '')
         assert "'min':" not in source and "'max':" not in source
 
     def test_messages_carry_sensor_data_and_action_keys(self):
-        agent = _agent()
         tools = [
             {'tool_name': 'Ntfy', 'role': 'pompiers', 'description': 'push'},
             {'tool_name': 'Ntfy', 'role': 'police', 'description': 'push'},
             {'tool_name': 'Text2Speech', 'description': 'speak'},
         ]
         data = {'input_0': {'temp1_celsius': 70.0}, 'input_1': {'noise_db': 92}}
-        messages = agent._build_messages(data, '', tools)
+        messages = agent_mod.build_messages('laya', data, tools)
         assert messages[0]['role'] == 'system'
         assert 'laya' in messages[0]['content']
         user = json.loads(messages[1]['content'])
@@ -105,11 +114,18 @@ class TestLayaPrompt:
         assert 'Use ONLY these action keys: pompiers, police, Text2Speech' in user['instruction']
 
     def test_messages_without_wired_actions_ask_for_roles(self):
-        agent = _agent()
-        user = json.loads(agent._build_messages({'input_0': {'pm10': 85}}, '', [])[1]['content'])
+        user = json.loads(agent_mod.build_messages('laya', {'input_0': {'pm10': 85}}, [])[1]['content'])
         assert user['available_actions'] == []
         assert 'pompiers, police, samu, mairie' in user['instruction']
         assert '<action_key>' in user['response_schema']['actions']
+
+    def test_plain_prompt_without_chat_template(self):
+        tokenizer = MagicMock()
+        tokenizer.chat_template = None
+        prompt = agent_mod._messages_to_prompt(tokenizer, [
+            {'role': 'system', 'content': 'persona'}, {'role': 'user', 'content': 'data'}])
+        assert prompt.startswith('SYSTEM: persona\nUSER: data')
+        assert prompt.endswith('ASSISTANT:')
 
 
 class TestLayaResponseParsing:
@@ -125,57 +141,85 @@ class TestLayaResponseParsing:
                 'junk': 'not a dict',
             },
         })
-        out = agent_mod.Node._parse_llm_response('```json\n' + raw + '\n```')
+        out = agent_mod.parse_response('Sure! ```json\n' + raw + '\n``` done')
         assert out['agent'] == {'type': 'SystemOneAgent', 'policy': 'laya'}
         assert set(out['actions']) == {'pompiers', 'mairie'}
         assert out['actions']['mairie']['type'] == 'default'
         assert out['decision']['rationale'] == 'fire likely'
         assert out['decision']['notify'] is True
         assert out['BOOL'] is True
-        assert 'description' not in out
 
     def test_silence(self):
-        out = agent_mod.Node._parse_llm_response(
+        out = agent_mod.parse_response(
             '{"decision": {"assessment": "nominal", "notify": true}, "actions": {}}')
         assert out['actions'] == {}
         assert out['decision']['notify'] is False
         assert out['BOOL'] is False
 
     def test_garbage_returns_none(self):
-        assert agent_mod.Node._parse_llm_response('no json here') is None
+        assert agent_mod.parse_response('no json here') is None
+        assert agent_mod.parse_response('[1, 2]') is None
 
 
 class TestSystemOneAgentLoadButton:
-    def test_inactive_until_loaded_then_toggle(self):
+    def test_load_runs_loader_then_toggle(self):
         agent = _agent()
         links = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
-        with patch.object(agent_mod.threading, 'Thread'):
+        loaded = []
+
+        def fake_loader(q, backend, model, server):
+            loaded.append((backend, model, server))
+            q.put({'loaded': True})
+
+        with patch.object(agent_mod, '_load_worker', fake_loader), \
+                patch.object(agent_mod, 'dpg_get_value', side_effect=lambda t: {
+                    agent._tag_backend: agent_mod.BACKEND_LOCAL,
+                    agent._tag_model: '/models/laya', agent._tag_policy: 'laya'}.get(t, '')):
             assert agent.update(2, links, {}, {'1:Demo': {'t': 12}}, {})['json'] == {}
-            assert agent._execute_active is False
-            assert agent._load_label() == 'Load laya'
+            assert agent._loaded is False and agent._load_label() == 'Load laya'
 
             agent._cb_load_policy()
-            assert agent._execute_active is True
-            assert agent._load_label() == 'Unload laya'
+            agent._thread.join(timeout=2)
+            assert loaded == [(agent_mod.BACKEND_LOCAL, '/models/laya', agent_mod.DEFAULT_SERVER_URL)]
+            with patch.object(agent_mod, '_infer_worker', lambda *a: None):
+                agent.update(2, links, {}, {'1:Demo': {'t': 12}}, {})
+            assert agent._loaded is True and agent._load_label() == 'Unload laya'
 
             agent._cb_load_policy()
-            assert agent._execute_active is False
+            assert agent._loaded is False
+
+    def test_load_failure_reported(self):
+        agent = _agent()
+        statuses = []
+        agent._set_status = statuses.append
+
+        def failing_loader(q, backend, model, server):
+            q.put({'error': 'OSError: no such model'})
+
+        with patch.object(agent_mod, '_load_worker', failing_loader):
+            agent._cb_load_policy()
+            agent._thread.join(timeout=2)
+            agent.update(2, [], {}, {}, {})
+        assert agent._loaded is False
+        assert any('Load failed' in s and 'no such model' in s for s in statuses)
 
     def test_loaded_state_persisted(self):
         agent = _agent()
-        with patch.object(agent_mod.threading, 'Thread'):
+        with patch.object(agent_mod, '_load_worker', lambda q, *a: q.put({'loaded': True})):
             agent._cb_load_policy()
-        settings = agent.get_setting_dict(2)
-        assert settings['execute_active'] is True
-        assert settings['policy'] == 'laya'
-        fresh = _agent()
-        fresh.set_setting_dict(2, {'execute_active': True, 'policy': 'laya', 'num_inputs': 1})
-        assert fresh._execute_active is True
+            agent._thread.join(timeout=2)
+            agent.update(2, [], {}, {}, {})
+            settings = agent.get_setting_dict(2)
+            assert settings['policy_loaded'] is True and settings['policy'] == 'laya'
+            fresh = _agent()
+            fresh.set_setting_dict(2, {'policy_loaded': True, 'policy': 'laya', 'num_inputs': 2})
+            fresh._thread.join(timeout=2)
+        assert fresh._loading is True and fresh.num_inputs == 2
 
 
 class TestDescribeActions:
     def test_keys_prefer_role(self):
-        described = agent_mod.Node.describe_actions([
+        described = agent_mod.describe_actions([
             {'tool_name': 'Ntfy', 'role': 'Pompiers '},
             {'tool_name': 'Buzzer'},
             'junk',
@@ -260,21 +304,11 @@ class TestNtfyNodeSend:
 
 
 # ----------------------------------------------------------------------
-# Demo -> SystemOneAgent (fake LLM) -> Ntfy chain
+# Demo -> SystemOneAgent (fake local model) -> Ntfy
 # ----------------------------------------------------------------------
 
-def _wait_for(predicate, timeout=2.0):
-    import time as _time
-    deadline = _time.time() + timeout
-    while not predicate() and _time.time() < deadline:
-        _time.sleep(0.01)
-    assert predicate()
-
-
 class TestChain:
-    def test_demo_to_agent_to_ntfy_with_fake_llm(self):
-        import node.AgentNode.node_ambiance_agent as engine
-
+    def test_demo_to_agent_to_ntfy_with_fake_local_model(self):
         demo = node_demo.Node()
         demo.tag_node_name = '1:Demo'
         demo._read_controls = lambda: (1.0, 0.0, 'temp1_celsius', 70)
@@ -291,19 +325,18 @@ class TestChain:
         links_agent = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
         links_ntfy = [('2:SystemOneAgent:JSON:Output01', '3:Ntfy:JSON:Input01')]
         instances = {'1:Demo': demo, '2:SystemOneAgent': agent, '3:Ntfy': ntfy}
-        seen_messages = []
+        seen = []
 
-        def fake_llm(result_queue, api_key, model, messages):
-            seen_messages.append(messages)
-            result_queue.put({'text': json.dumps({
+        def fake_infer(q, backend, model, server, messages):
+            seen.append((backend, model, messages))
+            q.put({'text': json.dumps({
                 'decision': {'assessment': 'very hot', 'rationale': 'fire', 'notify': True},
                 'actions': {'pompiers': {'enabled': True, 'type': 'urgent',
                                          'title': 'Feu', 'message': 'Départ de feu probable'}},
             })})
 
-        widgets = {agent._tag_apikey: 'key', agent._tag_model: 'model',
-                   agent._tag_prompt: '', agent._tag_cooldown: 1,
-                   agent._tag_provider: engine.PROVIDER_OPENROUTER}
+        widgets = {agent._tag_backend: agent_mod.BACKEND_LOCAL, agent._tag_model: 'laya',
+                   agent._tag_cooldown: 1, agent._tag_policy: 'laya'}
 
         def step(now):
             results = Results()
@@ -314,21 +347,25 @@ class TestChain:
             results['2:SystemOneAgent'] = agent.update(2, links_agent, {}, results, {})['json']
             return ntfy.update(3, links_ntfy, {}, results, {})['json']
 
-        with patch.object(engine, '_llm_worker', fake_llm), \
-                patch.object(engine, 'dpg_get_value', side_effect=lambda t: widgets.get(t, '')), \
+        with patch.object(agent_mod, '_load_worker', lambda q, *a: q.put({'loaded': True})), \
+                patch.object(agent_mod, '_infer_worker', fake_infer), \
+                patch.object(agent_mod, 'dpg_get_value', side_effect=lambda t: widgets.get(t, '')), \
                 patch.object(node_ntfy, '_post_worker') as post_worker:
             assert step(0.0) == {'enabled': False}  # not loaded: agent silent
-            with patch.object(agent_mod.threading, 'Thread'):
-                agent._cb_load_policy()
-            step(1.0)                                # LLM call started
-            agent._llm_thread.join(timeout=2)
+            agent._cb_load_policy()
+            agent._thread.join(timeout=2)
+            step(1.0)                                # load acknowledged, inference started
+            agent._thread.join(timeout=2)
             out = step(1.1)                          # response consumed, dispatched
 
-        user = json.loads(seen_messages[0][1]['content'])
+            _wait_for(lambda: post_worker.call_count == 1)
+
+        backend, model, messages = seen[0]
+        assert (backend, model) == (agent_mod.BACKEND_LOCAL, 'laya')
+        user = json.loads(messages[1]['content'])
         assert user['sensor_data']['input_0']['temp1_celsius'] == 70.0
         assert [a['key'] for a in user['available_actions']] == ['pompiers']
         assert out['sent'] is True and out['type'] == 'urgent'
-        _wait_for(lambda: post_worker.call_count == 1)
         url, headers, body, _ = post_worker.call_args[0]
         assert headers['Priority'] == 'urgent'
         assert 'Départ de feu probable' in body.decode('utf-8')

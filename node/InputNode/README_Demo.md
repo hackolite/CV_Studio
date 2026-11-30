@@ -23,16 +23,22 @@ Exemple de sortie (Value = 12, Randomness = 2, Period = 1) :
 
 ## Agent › SystemOneAgent
 
-Agent « Système 1 » piloté par un **LLM** : aucune règle ni seuil codé en dur.
-La combobox **Policy** sélectionne la persona ; `laya` est la première
-disponible. Le bouton **Load laya** démarre l'agent (lance aussi un scan des
-modèles) ; tant qu'il n'est pas chargé l'agent reste inactif, **Unload** le
-stoppe. Il partage le moteur de l'AmbianceAgent : **Provider**
-(OpenRouter / Google AI / Groq), **API key**, **Model** (+ *Scan models*),
-**Cooldown** (délai minimum entre deux appels, 1 s minimum). Groq est
-recommandé pour la latence. Les boutons **+ Add Input / - Remove Input**
-ajoutent ou retirent des entrées JSON ; *JsonInput* et *Decision* affichent
-l'entrée agrégée et la réponse du modèle.
+Agent « Système 1 » piloté par un **LLM local** (`laya`) : aucun fournisseur
+cloud, aucune clé API, aucune règle ni seuil codé en dur. La combobox
+**Policy** sélectionne la persona ; `laya` est la première disponible. Le
+bouton **Load laya** charge réellement le modèle (dans un thread) ; tant qu'il
+n'est pas chargé l'agent reste inactif, **Unload** le stoppe.
+
+| Backend                          | Champ *Model*                                     | Load |
+|----------------------------------|---------------------------------------------------|------|
+| `local (transformers)` (défaut)  | dossier du modèle ou identifiant déjà présent sur disque (cache HF) | charge `AutoModelForCausalLM` + tokenizer (`local_files_only`), GPU si dispo |
+| `server (Ollama / llama.cpp)`    | nom du modèle servi (ex. `laya`)                  | vérifie que *Server URL* (`http://localhost:11434/v1` par défaut, API compatible OpenAI) répond |
+
+**Cooldown** fixe le délai minimum entre deux inférences (1 s minimum). Les
+boutons **+ Add Input / - Remove Input** ajoutent ou retirent des entrées
+JSON ; *JsonInput* et *Decision* affichent l'entrée agrégée et la réponse du
+modèle. Le modèle chargé est mis en cache au niveau du module : un Reload ou
+un second agent réutilise les mêmes poids.
 
 ### Comment `laya` devine
 
