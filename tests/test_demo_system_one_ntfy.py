@@ -76,7 +76,7 @@ def _agent():
     agent = agent_mod.Node()
     agent.tag_node_name = '2:SystemOneAgent'
     for name in ('policy', 'checkpoint', 'method', 'threshold', 'min_role', 'second_role',
-                 'cooldown', 'summary', 'status', 'load_btn', 'json_input', 'tools'):
+                 'cooldown', 'summary', 'status', 'load_btn', 'json_input'):
         setattr(agent, f'_tag_{name}', f'2:SystemOneAgent:{name}')
     return agent
 
@@ -364,6 +364,19 @@ class TestLoad:
         assert any('pip install laya' in s for s in statuses)
         assert agent._load_label() == 'Load laya'
 
+    def test_install_hint_names_interpreter_and_missing_dependency(self):
+        hint = agent_mod.install_hint(ModuleNotFoundError(name='laya'))
+        assert hint.startswith('laya not installed') and sys.executable in hint
+        dep = agent_mod.install_hint(ModuleNotFoundError(name='vegaml'))
+        assert 'dependency missing: vegaml' in dep and 'not installed' not in dep
+        with patch.dict(sys.modules, {'laya': None}):
+            with pytest.raises(RuntimeError, match='pip install laya'):
+                agent_mod._import_laya()
+
+    def test_no_actions_label_widget(self):
+        source = open(agent_mod.__file__, encoding='utf-8').read()
+        assert 'ToolsValue' not in source and "'Actions: '" not in source
+
     def test_use_tf_env_set_before_import(self):
         with patch.dict(os.environ, {}, clear=False), \
                 patch.dict(sys.modules, {'laya': MagicMock()}):
@@ -592,6 +605,52 @@ class TestNtfyNodeSend:
 # ----------------------------------------------------------------------
 # Demo -> SystemOneAgent (fake laya) -> Ntfy
 # ----------------------------------------------------------------------
+
+class TestNtfyBlink:
+    def _node(self):
+        n = node_ntfy.Node()
+        n.tag_node_name = '3:Ntfy'
+        n.TYPE_JSON = 'JSON'   # robust to cross-file mocking of DpgNodeABC
+        n._white_theme = 'WHITE'
+        n._original_theme = 'ORIG'
+        n.send = lambda action: True
+        return n
+
+    def test_blinks_while_action_active_then_restores(self):
+        n = self._node()
+        bound = []
+        n._bind_theme = bound.append
+        n._handle_blink(True, now=100.0)
+        n._handle_blink(True, now=100.2)
+        n._handle_blink(True, now=100.7)
+        assert bound == ['WHITE', 'WHITE', 'ORIG']
+        n._handle_blink(False, now=101.0)        # held: still blinking
+        assert n._blink_active is True
+        n._handle_blink(False, now=100.7 + node_ntfy.Node.MIN_BLINK_DURATION)
+        assert n._blink_active is False and bound[-1] == 'ORIG'
+
+    def test_bool_trigger_single_tick_still_blinks(self):
+        n = self._node()
+        bound = []
+        n._bind_theme = bound.append
+        with patch.object(node_ntfy.time, 'time', side_effect=[10.0, 10.1, 10.6]):
+            n.update(3, [('1:T:JSON:Output01', '3:Ntfy:JSON:Input01')], {},
+                     {'1:T': {'BOOL': True}}, {})
+            n.update(3, [('1:T:JSON:Output01', '3:Ntfy:JSON:Input01')], {},
+                     {'1:T': {'BOOL': True}}, {})   # not rising anymore: action empty
+            n.update(3, [('1:T:JSON:Output01', '3:Ntfy:JSON:Input01')], {},
+                     {'1:T': {'BOOL': True}}, {})
+        assert bound == ['WHITE', 'WHITE', 'ORIG']
+        assert n._blink_active is True
+
+    def test_not_notified_does_not_blink(self):
+        n = self._node()
+        bound = []
+        n._bind_theme = bound.append
+        n.update(3, [('2:A:JSON:Output01', '3:Ntfy:JSON:Input01')], {},
+                 {'2:A': {'actions': {}, 'BOOL': False}}, {})
+        assert bound == [] and n._blink_active is False
+
 
 class TestChain:
     def test_demo_to_agent_to_two_ntfy(self):

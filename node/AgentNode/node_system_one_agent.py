@@ -55,6 +55,7 @@ import hashlib
 import json
 import os
 import queue
+import sys
 import threading
 import time
 
@@ -91,6 +92,19 @@ DEFAULT_SECOND_ROLE_THRESHOLD = 1.0  # 1.0 disables the second recipient
 DEFAULT_COOLDOWN_S = 5
 INSTALL_HINT = 'laya not installed — pip install laya'
 
+
+def install_hint(exc=None):
+    """Status text for a failed ``import laya``.
+
+    Only a missing ``laya`` itself gets the ``pip install laya`` hint, with
+    the interpreter to install into (the app may run in another venv than
+    the shell). A missing dependency names that module instead.
+    """
+    missing = getattr(exc, 'name', None)
+    if missing and missing.split('.')[0] != 'laya':
+        return f'laya dependency missing: {missing} — pip install laya (re-run to get deps)'
+    return f'{INSTALL_HINT} (python: {sys.executable})'
+
 # Loaded models, keyed by checkpoint name, so Reload / a second agent reuse
 # the same weights instead of reloading them.
 _MODEL_CACHE = {}
@@ -107,7 +121,7 @@ def _import_laya():
     try:
         import laya
     except ModuleNotFoundError as exc:
-        raise RuntimeError(INSTALL_HINT) from exc
+        raise RuntimeError(install_hint(exc)) from exc
     return laya
 
 
@@ -522,7 +536,6 @@ class Node(BaseNode):
         self._previous_values = {}
         self._pending = None  # (role_keys, values, checkpoint, method) of the running call
         self._last_json_input_text = None
-        self._last_tools_text = None
         self._show_json_input = True
         self._show_summary = True
 
@@ -536,7 +549,6 @@ class Node(BaseNode):
         self._tag_cooldown = None
         self._tag_json_input = None
         self._tag_summary = None
-        self._tag_tools = None
         self._tag_status = None
         self._tag_out_val = None
 
@@ -566,7 +578,6 @@ class Node(BaseNode):
         self._tag_cooldown = tag + ':CooldownValue'
         self._tag_json_input = tag + ':JsonInputValue'
         self._tag_summary = tag + ':SummaryValue'
-        self._tag_tools = tag + ':ToolsValue'
         self._tag_status = tag + ':StatusValue'
         tag_out = tag + ':' + self.TYPE_JSON + ':Output01'
         self._tag_out_val = tag_out + 'Value'
@@ -671,11 +682,6 @@ class Node(BaseNode):
                     readonly=True,
                     show=self._show_summary,
                 )
-
-            with dpg.node_attribute(tag=tag + ':ToolsAttr',
-                                    attribute_type=dpg.mvNode_Attr_Static):
-                dpg.add_text(tag=self._tag_tools,
-                             default_value='Actions: (none wired)')
 
             with dpg.node_attribute(tag=tag + ':InputMgmt',
                                     attribute_type=dpg.mvNode_Attr_Static):
@@ -927,7 +933,6 @@ class Node(BaseNode):
                     break
         self._refresh_json_input(aggregated)
         self._last_tools = self._discover_tools(node_result_dict)
-        self._refresh_tools_text(self._last_tools)
 
         if self._loading:
             self._poll_loading()
@@ -1028,18 +1033,6 @@ class Node(BaseNode):
         if latency_ms is not None:
             text += f' · {latency_ms} ms'
         self._set_status(f'{text} ({remaining_s} s)')
-
-    def _refresh_tools_text(self, tools):
-        names = [f"{a['tool']}[{a['role']}]" if a['role'] else a['tool']
-                 for a in describe_actions(tools)]
-        text = 'Actions: ' + (', '.join(names) if names else '(none wired)')
-        if text == self._last_tools_text:
-            return
-        self._last_tools_text = text
-        try:
-            dpg_set_value(self._tag_tools, text)
-        except (SystemError, AttributeError):
-            pass
 
     def _refresh_json_input(self, aggregated):
         try:
