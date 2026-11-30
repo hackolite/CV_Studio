@@ -13,17 +13,19 @@ The node therefore never writes rules nor prompts for text generation:
     State      = raw JSON of the wired Input nodes, enriched per variable with
                  the previous value and the change (an encoder reads a lone
                  number poorly) and a short textual summary.
-    Questions  = built dynamically from the wired Action nodes:
-                 - ONE global ``noul`` question: "does this data require
-                   notifying someone?" (act or not),
-                 - ONE ``choice`` question whose options are the roles of the
-                   wired Ntfy nodes (who to notify), asked only when at least
-                   two distinct roles are wired.
-    Decision   = act only when P(true) >= Threshold. The recipient is the
-                 most probable role (gated by "Min role confidence"); the
-                 runner-up is notified too when its probability reaches
-                 "Second role threshold" (1.0 = disabled). Below the
-                 threshold -> empty ``actions`` and ``BOOL`` false.
+    Questions  = built dynamically from the wired Action nodes, according
+                 to the Method combobox:
+                 A. noul + choice — ONE global ``noul`` (act or not) and ONE
+                    ``choice`` over the wired Ntfy roles (who), asked only
+                    with >= 2 distinct roles; one recipient (two with the
+                    "Second role threshold" slider).
+                 B. noul per role — one ``noul`` per wired Ntfy; every role
+                    with P(true) >= Threshold is notified (several).
+                 C. choice only — one ``choice`` over the roles plus a
+                    "nothing" option; act = 1 - P(nothing); one recipient.
+    Decision   = act only when P >= Threshold; recipients as above, gated
+                 by "Min role confidence" / "Second role threshold" (A, C).
+                 Below the threshold -> empty ``actions`` and ``BOOL`` false.
 
 The notification priority is *not* guessed: the agent emits no ``type`` so
 the Ntfy node applies its own configured Type.
@@ -32,7 +34,7 @@ Output Super JSON (consumed unchanged by the Ntfy node)::
 
     {"agent": {"type": "SystemOneAgent", "policy": "laya",
                "checkpoint": "laya"},
-     "decision": {"act": 0.85, "threshold": 0.5,
+     "decision": {"method": "A: noul + choice", "act": 0.85, "threshold": 0.5,
                   "roles": {"pompiers": 0.7, "police": 0.2, "mairie": 0.1},
                   "notified": ["pompiers"], "min_role_confidence": 0.0,
                   "second_role_threshold": 1.0, "confidence": {...}},
@@ -40,8 +42,8 @@ Output Super JSON (consumed unchanged by the Ntfy node)::
                               "message": "...", "probability": 0.7}},
      "BOOL": true}
 
-Limit: a ``choice`` names one main recipient (its probabilities sum to 1);
-"pompiers AND police" is only reachable through "Second role threshold".
+Limit: a ``choice`` (A, C) names one main recipient (probabilities sum to 1);
+"pompiers AND police" needs "Second role threshold" or method B.
 
 Checkpoints (combobox): ``laya`` (English, ModernBERT-large),
 ``laya-typed-decisions`` (same repo, ``typed-decisions`` subfolder),
@@ -73,6 +75,15 @@ CHECKPOINTS = [CHECKPOINT_EN, CHECKPOINT_TYPED, CHECKPOINT_ML]
 
 QID_ACT = 'act'
 QID_ROLE = 'role'
+QID_ROLE_PREFIX = 'notify_'
+NONE_OPTION = 'nothing'
+
+# Question designs selectable with the Method combobox.
+METHOD_A = 'A: noul + choice'       # one global noul, one choice of role
+METHOD_B = 'B: noul per role'       # one noul per wired Ntfy, several recipients
+METHOD_C = 'C: choice only'         # one choice with a "nothing" option
+METHODS = [METHOD_A, METHOD_B, METHOD_C]
+DEFAULT_METHOD = METHOD_A
 
 DEFAULT_THRESHOLD = 0.5
 DEFAULT_MIN_ROLE_CONFIDENCE = 0.0
@@ -233,40 +244,79 @@ def role_keys_of(tools):
     return keys
 
 
-def build_questions(tools):
+def _pretty(key):
+    return key.replace('_', ' ')
+
+
+def _act_question():
+    return {
+        'type': 'noul',
+        'instructions': (
+            'Does this sensor data describe a situation that requires '
+            'notifying someone?'
+        ),
+        'criteria': {
+            'false': 'No. The readings are ordinary; nobody needs to be told.',
+            'true': 'Yes. Someone should be notified about these readings.',
+        },
+    }
+
+
+def _role_criteria(role_keys):
+    return {
+        key: f'Notify "{_pretty(key)}": the situation falls under what '
+             f'{_pretty(key)} handles.'
+        for key in role_keys
+    }
+
+
+def build_questions(tools, method=DEFAULT_METHOD):
     """Typed laya questions for the wired actions; ``(questions, role_keys)``.
 
-    One global ``noul`` (act or not) and, when at least two distinct roles
-    are wired, one ``choice`` whose options are those roles (who to notify).
+    A: one global ``noul`` (act or not) and, when at least two distinct roles
+       are wired, one ``choice`` whose options are those roles.
+    B: one ``noul`` per role ("notify <role>?"), several recipients possible.
+    C: one ``choice`` whose options are the roles plus ``nothing``.
     Nothing about priority or severity: the Ntfy node owns its priority.
     """
     role_keys = role_keys_of(tools)
-    questions = {
-        QID_ACT: {
-            'type': 'noul',
-            'instructions': (
-                'Does this sensor data describe a situation that requires '
-                'notifying someone?'
-            ),
-            'criteria': {
-                'false': 'No. The readings are ordinary; nobody needs to be told.',
-                'true': 'Yes. Someone should be notified about these readings.',
-            },
-        },
-    }
-    if len(role_keys) >= 2:
+    questions = {}
+    if method == METHOD_B:
+        for key in role_keys:
+            questions[QID_ROLE_PREFIX + key] = {
+                'type': 'noul',
+                'instructions': (
+                    f'Given this sensor data, should "{_pretty(key)}" be '
+                    f'notified right now?'
+                ),
+                'criteria': {
+                    'false': f'No. Nothing here concerns {_pretty(key)}.',
+                    'true': f'Yes. {_pretty(key)} should be notified.',
+                },
+            }
+        if not questions:
+            questions[QID_ACT] = _act_question()
+    elif method == METHOD_C:
+        criteria = _role_criteria(role_keys)
+        criteria[NONE_OPTION] = 'Notify nobody: the readings do not call for any action.'
         questions[QID_ROLE] = {
             'type': 'choice',
             'instructions': (
-                'If someone must be notified about this sensor data, who is '
-                'the right recipient?'
+                'Given this sensor data, who should be notified, if anyone?'
             ),
-            'criteria': {
-                key: f'Notify "{key.replace("_", " ")}": the situation falls '
-                     f'under what {key.replace("_", " ")} handles.'
-                for key in role_keys
-            },
+            'criteria': criteria,
         }
+    else:
+        questions[QID_ACT] = _act_question()
+        if len(role_keys) >= 2:
+            questions[QID_ROLE] = {
+                'type': 'choice',
+                'instructions': (
+                    'If someone must be notified about this sensor data, who is '
+                    'the right recipient?'
+                ),
+                'criteria': _role_criteria(role_keys),
+            }
     return questions, role_keys
 
 
@@ -293,51 +343,86 @@ def build_message(values, act_probability, role_probability=None):
     return text
 
 
+def _confidence(answer):
+    return answer.get('answer_confidence', answer.get('confidence'))
+
+
+def _choice_probabilities(answers, labels):
+    role_answer = _answer(answers, QID_ROLE, 'choice')
+    probabilities = role_answer.get('probabilities')
+    if not isinstance(probabilities, dict):
+        raise ValueError('role answer has no probabilities')
+    out = {}
+    for key in labels:
+        probability = probabilities.get(key)
+        if not _is_number(probability):
+            raise ValueError(f'role {key!r}: no probability')
+        out[key] = round(float(probability), 4)
+    return out, _confidence(role_answer)
+
+
+def _pick_recipients(roles, min_role_confidence, second_role_threshold):
+    ranked = sorted(roles.items(), key=lambda kv: kv[1], reverse=True)
+    if not ranked or ranked[0][1] < min_role_confidence:
+        return []
+    notified = [ranked[0][0]]
+    if len(ranked) > 1 and ranked[1][1] >= second_role_threshold:
+        notified.append(ranked[1][0])
+    return notified
+
+
 def decide(result, role_keys, values, threshold, checkpoint,
            min_role_confidence=DEFAULT_MIN_ROLE_CONFIDENCE,
-           second_role_threshold=DEFAULT_SECOND_ROLE_THRESHOLD):
+           second_role_threshold=DEFAULT_SECOND_ROLE_THRESHOLD,
+           method=DEFAULT_METHOD):
     """Turn a ``predict`` result into the Super JSON. Raises ValueError if malformed.
 
-    noul decides whether to act (P(true) >= threshold); the choice picks the
-    recipient among ``role_keys`` (argmax, gated by ``min_role_confidence``;
-    the runner-up is added when it reaches ``second_role_threshold``).
+    A: noul decides whether to act (P(true) >= threshold); the choice picks
+       the recipient (argmax, gated by ``min_role_confidence``; the runner-up
+       is added when it reaches ``second_role_threshold``).
+    B: every role whose noul P(true) >= threshold is notified; ``act`` is the
+       highest of those probabilities.
+    C: ``act`` = 1 - P(nothing); when act >= threshold the recipient is picked
+       as in A among the real roles.
     """
     if not isinstance(result, dict) or not isinstance(result.get('answers'), dict):
         raise ValueError('predict() returned no "answers" dict')
     answers = result['answers']
-
-    act_answer = _answer(answers, QID_ACT, 'noul')
-    act = act_answer.get('noul')
-    if not _is_number(act):
-        raise ValueError('act answer has no P(true)')
-    act = round(float(act), 4)
-    confidence = {QID_ACT: act_answer.get('answer_confidence',
-                                          act_answer.get('confidence'))}
-
+    confidence = {}
     roles = {}
-    if len(role_keys) >= 2:
-        role_answer = _answer(answers, QID_ROLE, 'choice')
-        probabilities = role_answer.get('probabilities')
-        if not isinstance(probabilities, dict):
-            raise ValueError('role answer has no probabilities')
-        for key in role_keys:
-            probability = probabilities.get(key)
-            if not _is_number(probability):
-                raise ValueError(f'role {key!r}: no probability')
-            roles[key] = round(float(probability), 4)
-        confidence[QID_ROLE] = role_answer.get('answer_confidence',
-                                               role_answer.get('confidence'))
-    elif role_keys:
-        roles[role_keys[0]] = 1.0
+    none_probability = None
 
-    notified = []
-    if act >= threshold and roles:
-        ranked = sorted(roles.items(), key=lambda kv: kv[1], reverse=True)
-        best_key, best_probability = ranked[0]
-        if best_probability >= min_role_confidence:
-            notified.append(best_key)
-            if len(ranked) > 1 and ranked[1][1] >= second_role_threshold:
-                notified.append(ranked[1][0])
+    if method == METHOD_B and role_keys:
+        for key in role_keys:
+            answer = _answer(answers, QID_ROLE_PREFIX + key, 'noul')
+            probability = answer.get('noul')
+            if not _is_number(probability):
+                raise ValueError(f'role {key!r}: no P(true)')
+            roles[key] = round(float(probability), 4)
+            confidence[key] = _confidence(answer)
+        act = max(roles.values())
+        notified = [key for key, p in roles.items() if p >= threshold]
+    elif method == METHOD_C:
+        probabilities, confidence[QID_ROLE] = _choice_probabilities(
+            answers, list(role_keys) + [NONE_OPTION])
+        none_probability = probabilities.pop(NONE_OPTION)
+        roles = probabilities
+        act = round(1.0 - none_probability, 4)
+        notified = (_pick_recipients(roles, min_role_confidence, second_role_threshold)
+                    if act >= threshold else [])
+    else:
+        act_answer = _answer(answers, QID_ACT, 'noul')
+        act = act_answer.get('noul')
+        if not _is_number(act):
+            raise ValueError('act answer has no P(true)')
+        act = round(float(act), 4)
+        confidence[QID_ACT] = _confidence(act_answer)
+        if len(role_keys) >= 2:
+            roles, confidence[QID_ROLE] = _choice_probabilities(answers, role_keys)
+        elif role_keys:
+            roles[role_keys[0]] = 1.0
+        notified = (_pick_recipients(roles, min_role_confidence, second_role_threshold)
+                    if act >= threshold else [])
 
     actions = {}
     for key in notified:
@@ -348,18 +433,22 @@ def decide(result, role_keys, values, threshold, checkpoint,
             'message': build_message(values, act, role_probability),
             'probability': roles[key],
         }
+    decision = {
+        'method': method,
+        'act': act,
+        'threshold': threshold,
+        'roles': roles,
+        'notified': notified,
+        'min_role_confidence': min_role_confidence,
+        'second_role_threshold': second_role_threshold,
+        'confidence': confidence,
+    }
+    if none_probability is not None:
+        decision['nothing'] = none_probability
     return {
         'agent': {'type': _AGENT_TYPE, 'policy': POLICY_LAYA,
                   'checkpoint': checkpoint},
-        'decision': {
-            'act': act,
-            'threshold': threshold,
-            'roles': roles,
-            'notified': notified,
-            'min_role_confidence': min_role_confidence,
-            'second_role_threshold': second_role_threshold,
-            'confidence': confidence,
-        },
+        'decision': decision,
         'actions': actions,
         'BOOL': bool(actions),
     }
@@ -373,6 +462,8 @@ def format_decision(output):
     text = f'act {decision.get("act", 0.0):.2f}'
     if ranked:
         text += ' | ' + ', '.join(f'{key} {p:.2f}' for key, p in ranked)
+    if decision.get('nothing') is not None:
+        text += f', {NONE_OPTION} {decision["nothing"]:.2f}'
     notified = decision.get('notified') or []
     text += ' -> ' + (', '.join(notified) if notified else 'nothing')
     return text
@@ -414,6 +505,7 @@ class Node(BaseNode):
 
         self._policy_name = POLICY_LAYA
         self._checkpoint = CHECKPOINT_EN
+        self._method = DEFAULT_METHOD
         self._model = None
         self._loading = False
         self._state = 'READY'  # READY | RUNNING | COOLDOWN
@@ -428,7 +520,7 @@ class Node(BaseNode):
         self._last_tools = []
         self._last_fingerprint = None
         self._previous_values = {}
-        self._pending = None  # (role_keys, values, checkpoint) of the running call
+        self._pending = None  # (role_keys, values, checkpoint, method) of the running call
         self._last_json_input_text = None
         self._last_tools_text = None
         self._show_json_input = True
@@ -437,6 +529,7 @@ class Node(BaseNode):
         self._tag_policy = None
         self._tag_load_btn = None
         self._tag_checkpoint = None
+        self._tag_method = None
         self._tag_threshold = None
         self._tag_min_role = None
         self._tag_second_role = None
@@ -466,6 +559,7 @@ class Node(BaseNode):
         self._tag_policy = tag + ':PolicyValue'
         self._tag_load_btn = tag + ':LoadPolicyBtn'
         self._tag_checkpoint = tag + ':CheckpointValue'
+        self._tag_method = tag + ':MethodValue'
         self._tag_threshold = tag + ':ThresholdValue'
         self._tag_min_role = tag + ':MinRoleConfidenceValue'
         self._tag_second_role = tag + ':SecondRoleThresholdValue'
@@ -502,6 +596,14 @@ class Node(BaseNode):
                     label=self._load_label(),
                     width=w,
                     callback=self._cb_load_policy,
+                )
+                dpg.add_combo(
+                    tag=self._tag_method,
+                    label='Method',
+                    items=METHODS,
+                    default_value=DEFAULT_METHOD,
+                    width=w - 70,
+                    callback=self._cb_method_changed,
                 )
 
             with dpg.node_attribute(tag=tag + ':ThresholdAttr',
@@ -686,6 +788,15 @@ class Node(BaseNode):
         name = self._widget(self._tag_checkpoint, self._checkpoint)
         return name if name in CHECKPOINTS else CHECKPOINT_EN
 
+    def _current_method(self):
+        name = self._widget(self._tag_method, self._method)
+        self._method = name if name in METHODS else DEFAULT_METHOD
+        return self._method
+
+    def _cb_method_changed(self, sender=None, app_data=None, user_data=None):
+        self._method = app_data if app_data in METHODS else DEFAULT_METHOD
+        self._last_fingerprint = None  # re-ask with the new questions
+
     def _read_threshold(self):
         value = self._widget(self._tag_threshold, self._threshold)
         self._threshold = min(max(float(value), 0.0), 1.0)
@@ -863,12 +974,13 @@ class Node(BaseNode):
         fingerprint = values_fingerprint(values)
         if fingerprint == self._last_fingerprint:
             return
-        questions, role_keys = build_questions(self._last_tools)
+        method = self._current_method()
+        questions, role_keys = build_questions(self._last_tools, method)
         if not role_keys:
             self._set_status('[*] no action node connected')
             return
         self._last_fingerprint = fingerprint
-        self._pending = (role_keys, values, self._checkpoint)
+        self._pending = (role_keys, values, self._checkpoint, method)
         self._drain_queue()
         self._state = 'RUNNING'
         self._thread = threading.Thread(
@@ -884,7 +996,8 @@ class Node(BaseNode):
             result = self._queue.get_nowait()
         except queue.Empty:
             return
-        role_keys, values, checkpoint = self._pending or ([], {}, self._checkpoint)
+        role_keys, values, checkpoint, method = (
+            self._pending or ([], {}, self._checkpoint, self._method))
         self._pending = None
         self._previous_values = dict(values)
         self._state = 'COOLDOWN'
@@ -896,7 +1009,7 @@ class Node(BaseNode):
             output = decide(result['result'], role_keys, values,
                             self._read_threshold(), checkpoint,
                             self._read_min_role_confidence(),
-                            self._read_second_role_threshold())
+                            self._read_second_role_threshold(), method)
         except (ValueError, TypeError, KeyError) as exc:
             self._set_status(f'[!] malformed answer: {exc}')
             self._set_summary(str(result.get('result'))[:300])
@@ -959,12 +1072,14 @@ class Node(BaseNode):
             'num_inputs': self.num_inputs,
             'policy': self._policy_name,
             'checkpoint': self._current_checkpoint(),
+            'method': self._current_method(),
             'policy_loaded': self._loaded or self._loading,
             'show_json_input': self._show_json_input,
             'show_summary': self._show_summary,
         }
-        for k in (self._tag_policy, self._tag_checkpoint, self._tag_threshold,
-                  self._tag_min_role, self._tag_second_role, self._tag_cooldown):
+        for k in (self._tag_policy, self._tag_checkpoint, self._tag_method,
+                  self._tag_threshold, self._tag_min_role, self._tag_second_role,
+                  self._tag_cooldown):
             try:
                 d[k] = dpg_get_value(k)
             except (SystemError, AttributeError):
@@ -975,8 +1090,9 @@ class Node(BaseNode):
         wanted = min(max(int(setting_dict.get('num_inputs', 1)), 1), self._MAX_INPUTS)
         while self.num_inputs < wanted:
             self._cb_add_input()
-        for k in (self._tag_policy, self._tag_checkpoint, self._tag_threshold,
-                  self._tag_min_role, self._tag_second_role, self._tag_cooldown):
+        for k in (self._tag_policy, self._tag_checkpoint, self._tag_method,
+                  self._tag_threshold, self._tag_min_role, self._tag_second_role,
+                  self._tag_cooldown):
             if k in setting_dict:
                 try:
                     dpg_set_value(k, setting_dict[k])
@@ -987,6 +1103,8 @@ class Node(BaseNode):
             self._policy_name = POLICY_LAYA
         checkpoint = setting_dict.get('checkpoint', CHECKPOINT_EN)
         self._checkpoint = checkpoint if checkpoint in CHECKPOINTS else CHECKPOINT_EN
+        method = setting_dict.get('method', DEFAULT_METHOD)
+        self._method = method if method in METHODS else DEFAULT_METHOD
         self._show_json_input = bool(setting_dict.get('show_json_input', True))
         self._show_summary = bool(setting_dict.get('show_summary', True))
         self._set_show(self._tag_json_input, self._show_json_input)

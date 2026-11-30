@@ -75,7 +75,7 @@ class TestDemoNodePeriod:
 def _agent():
     agent = agent_mod.Node()
     agent.tag_node_name = '2:SystemOneAgent'
-    for name in ('policy', 'checkpoint', 'threshold', 'min_role', 'second_role',
+    for name in ('policy', 'checkpoint', 'method', 'threshold', 'min_role', 'second_role',
                  'cooldown', 'summary', 'status', 'load_btn', 'json_input', 'tools'):
         setattr(agent, f'_tag_{name}', f'2:SystemOneAgent:{name}')
     return agent
@@ -106,7 +106,10 @@ class FakeLaya:
         answers = {}
         for qid, q in questions.items():
             if q['type'] == 'noul':
-                p = self.act
+                if qid == agent_mod.QID_ACT:
+                    p = self.act
+                else:  # method B: per-role noul
+                    p = self.role_probs.get(qid[len(agent_mod.QID_ROLE_PREFIX):], 0.1)
                 answers[qid] = {'type': 'noul', 'noul': p, 'confidence': max(p, 1 - p),
                                 'answer_confidence': max(p, 1 - p), 'action': {}}
             elif q['type'] == 'choice':
@@ -255,6 +258,97 @@ class TestDecide:
                              ['a', 'b'], {}, 0.5, 'laya')
         with pytest.raises(ValueError):
             agent_mod.decide('not a dict', [], {}, 0.5, 'laya')
+
+
+class TestMethods:
+    TOOLS = [{'tool_name': 'Ntfy', 'role': 'pompiers'}, {'tool_name': 'Ntfy', 'role': 'police'},
+             {'tool_name': 'Ntfy', 'role': 'mairie'}]
+
+    def _run(self, method, fake, tools=None, threshold=0.5, min_role=0.0, second=1.0):
+        questions, roles = agent_mod.build_questions(tools or self.TOOLS, method)
+        result = fake.predict({'summary': 'x'}, questions)
+        return questions, agent_mod.decide(result, roles, {'t': 1.0}, threshold, 'laya',
+                                           min_role, second, method)
+
+    def test_method_list_and_default(self):
+        assert agent_mod.METHODS == ['A: noul + choice', 'B: noul per role', 'C: choice only']
+        assert agent_mod.DEFAULT_METHOD == agent_mod.METHOD_A
+
+    def test_b_one_noul_per_role_several_recipients(self):
+        fake = FakeLaya(role_probs={'pompiers': 0.8, 'police': 0.6, 'mairie': 0.2})
+        questions, out = self._run(agent_mod.METHOD_B, fake)
+        assert list(questions) == ['notify_pompiers', 'notify_police', 'notify_mairie']
+        assert all(q['type'] == 'noul' for q in questions.values())
+        assert list(out['actions']) == ['pompiers', 'police']
+        assert out['decision']['act'] == 0.8
+        assert out['decision']['roles'] == {'pompiers': 0.8, 'police': 0.6, 'mairie': 0.2}
+        assert agent_mod.format_decision(out) == \
+            'act 0.80 | pompiers 0.80, police 0.60, mairie 0.20 -> pompiers, police'
+
+    def test_b_nothing_above_threshold(self):
+        fake = FakeLaya(role_probs={'pompiers': 0.4, 'police': 0.3, 'mairie': 0.2})
+        _, out = self._run(agent_mod.METHOD_B, fake)
+        assert out['actions'] == {} and out['BOOL'] is False
+
+    def test_b_single_role(self):
+        _, out = self._run(agent_mod.METHOD_B, FakeLaya(role_probs={'mairie': 0.7}),
+                           tools=[{'tool_name': 'Ntfy', 'role': 'mairie'}])
+        assert list(out['actions']) == ['mairie']
+
+    def test_c_choice_with_nothing_option(self):
+        fake = FakeLaya(role_probs={'pompiers': 0.6, 'police': 0.1, 'mairie': 0.1,
+                                    'nothing': 0.2})
+        questions, out = self._run(agent_mod.METHOD_C, fake)
+        assert list(questions) == ['role']
+        assert list(questions['role']['criteria']) == ['pompiers', 'police', 'mairie', 'nothing']
+        assert list(out['actions']) == ['pompiers']
+        assert abs(out['decision']['act'] - 0.8) < 1e-6
+        assert out['decision']['nothing'] == 0.2
+        assert 'nothing' not in out['decision']['roles']
+        assert agent_mod.format_decision(out).endswith('mairie 0.10, nothing 0.20 -> pompiers')
+
+    def test_c_nothing_wins_sends_nothing(self):
+        fake = FakeLaya(role_probs={'pompiers': 0.3, 'police': 0.1, 'mairie': 0.0,
+                                    'nothing': 0.6})
+        _, out = self._run(agent_mod.METHOD_C, fake)
+        assert out['actions'] == {} and out['BOOL'] is False
+
+    def test_c_single_role_still_asks_choice(self):
+        questions, roles = agent_mod.build_questions(
+            [{'tool_name': 'Ntfy', 'role': 'mairie'}], agent_mod.METHOD_C)
+        assert list(questions['role']['criteria']) == ['mairie', 'nothing']
+
+    def test_c_second_role_threshold(self):
+        fake = FakeLaya(role_probs={'pompiers': 0.45, 'police': 0.4, 'mairie': 0.05,
+                                    'nothing': 0.1})
+        _, out = self._run(agent_mod.METHOD_C, fake, second=0.4)
+        assert list(out['actions']) == ['pompiers', 'police']
+
+    def test_unknown_method_falls_back_to_a(self):
+        questions, _ = agent_mod.build_questions(self.TOOLS, 'bogus')
+        assert list(questions) == ['act', 'role']
+
+    def test_node_switches_method_and_persists_it(self):
+        agent = _agent()
+        values = {agent._tag_method: agent_mod.METHOD_B}
+        agent._widget = lambda tag, fallback: values.get(tag, fallback)
+        fake = FakeLaya(role_probs={'pompiers': 0.9, 'mairie': 0.7})
+        _load_fake(agent, fake)
+        agent._read_cooldown = lambda: 0
+        inference = TestInference()
+        out = inference._cycle(agent, inference._results(agent, ['pompiers', 'mairie'], {'t': 1}))
+        assert list(fake.calls[0][1]) == ['notify_pompiers', 'notify_mairie']
+        assert list(out['actions']) == ['pompiers', 'mairie']
+        assert out['decision']['method'] == agent_mod.METHOD_B
+        assert agent.get_setting_dict(2)['method'] == agent_mod.METHOD_B
+        # Switching the method re-asks even though the readings did not change.
+        values[agent._tag_method] = agent_mod.METHOD_C
+        agent._cb_method_changed(None, agent_mod.METHOD_C)
+        inference._cycle(agent, inference._results(agent, ['pompiers', 'mairie'], {'t': 1}))
+        assert list(fake.calls[1][1]) == ['role']
+        fresh = _agent()
+        fresh.set_setting_dict(2, {'method': agent_mod.METHOD_C})
+        assert fresh._method == agent_mod.METHOD_C
 
 
 class TestLoad:

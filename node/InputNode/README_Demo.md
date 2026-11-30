@@ -51,6 +51,7 @@ niveau du module : **Reload** ne recharge pas un checkpoint déjà résident).
 | Policy          | `laya` (seule policy pour l'instant)                                  |
 | Checkpoint      | `laya` (anglais), `laya-typed-decisions`, `laya-multilingual`         |
 | Load / Reload / Unload | Charge le modèle dans un thread ; agent inactif tant que rien n'est chargé |
+| Method          | Design des questions : `A: noul + choice` (défaut), `B: noul per role`, `C: choice only` |
 | Threshold       | Seuil 0–1 (défaut 0.5) sur P(agir) : en dessous, rien n'est envoyé   |
 | Min role confidence | 0–1 (défaut 0.0) : rien n'est envoyé si le rôle le plus probable est sous cette valeur |
 | Second role threshold | 0–1 (défaut 1.0 = désactivé) : le deuxième rôle est aussi notifié si sa probabilité atteint cette valeur |
@@ -65,7 +66,20 @@ résout lui-même le sous-dossier `typed-decisions` du dépôt HF). L'état
 « chargé » est persisté dans les settings : au rechargement du projet le nœud
 relance un Load automatiquement.
 
-### Fonctionnement : State → noul (agir ?) → choice (qui ?) → Ntfy
+### Les trois méthodes (combobox Method)
+
+| Méthode | Questions posées | Destinataires |
+|---------|------------------|---------------|
+| **A. noul + choice** | un `noul` global (agir ?) + un `choice` de rôle (qui ?), posé si ≥ 2 rôles | un seul (deux avec *Second role threshold*) |
+| **B. noul per role** | un `noul` par nœud Ntfy branché : *should "pompiers" be notified?* | plusieurs : chaque rôle dont P(true) ≥ Threshold |
+| **C. choice only** | un `choice` avec les rôles **plus une option `nothing`** ; act = 1 − P(nothing) | un seul (deux avec *Second role threshold*) |
+
+Changer de méthode ne modifie rien d'autre (State, Load, Cooldown, Ntfy) et
+relance une inférence au prochain tick. *Min role confidence* et *Second
+role threshold* ne s'appliquent qu'aux méthodes à `choice` (A, C). La
+méthode est persistée dans les settings ; `decision.method` la rappelle.
+
+### Fonctionnement (méthode A) : State → noul (agir ?) → choice (qui ?) → Ntfy
 
 1. **State** — le JSON brut des nœuds Input branchés, complété par variable
    avec la valeur précédente (dernière inférence) et la variation
@@ -113,10 +127,11 @@ Exemple de sortie (Super JSON, inchangé pour le nœud Ntfy) :
 
 ### Limites
 
-- **Un seul destinataire principal** : un `choice` répartit une probabilité
-  totale de 1 entre les rôles, il ne désigne qu'un gagnant. Un cas
-  « pompiers **et** police » n'est possible qu'avec le slider **Second role
-  threshold** (ex. 0.3 : le deuxième rôle est notifié s'il atteint 30 %).
+- **Un seul destinataire principal (A, C)** : un `choice` répartit une
+  probabilité totale de 1 entre les rôles, il ne désigne qu'un gagnant. Un
+  cas « pompiers **et** police » n'est possible qu'avec le slider **Second
+  role threshold** (ex. 0.3) ou avec la méthode **B** (un noul par rôle),
+  qui en contrepartie ne compare pas les rôles entre eux.
 - Laya **n'est pas un moteur zero-shot** : il a été entraîné sur des familles
   de décisions données ; sur des capteurs et des rôles qu'il n'a jamais vus,
   ses probabilités peuvent être arbitraires.
