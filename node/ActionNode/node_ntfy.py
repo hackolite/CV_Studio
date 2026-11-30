@@ -16,6 +16,13 @@ The node reads the ``actions.Ntfy`` entry of an agent's Super JSON::
 
 ``type`` is the ntfy priority (``min``, ``low``, ``default``, ``high``,
 ``urgent``). The URL and the default type can also be set on the node itself.
+
+The **Role** field (e.g. ``pompiers``, ``police``, ``samu``, ``mairie``) lets
+an agent address several Ntfy nodes independently: when a role is set the node
+only consumes ``actions.<role>``; when it is empty it consumes ``actions.Ntfy``
+(the agent's most severe alert). The role is advertised to the agent through
+``get_tool_template()``.
+
 The node also accepts a plain ``{"BOOL": true}`` trigger JSON, in which case
 the node's own type / title are used.
 """
@@ -36,6 +43,9 @@ NTFY_TYPES = ['min', 'low', 'default', 'high', 'urgent']
 DEFAULT_TYPE = 'default'
 DEFAULT_URL = 'https://ntfy.sh/cv_studio'
 DEFAULT_TITLE = 'CV Studio'
+DEFAULT_ROLE = ''
+ROLE_SUGGESTIONS = ['', 'pompiers', 'police', 'samu', 'mairie', 'gestionnaire',
+                    'prefecture']
 REQUEST_TIMEOUT_S = 10
 
 _TOOL_TEMPLATE = {
@@ -156,11 +166,22 @@ class Node(BaseNode):
         self._tag_url = None
         self._tag_type = None
         self._tag_title = None
+        self._tag_role = None
         self._tag_status = None
         self._tag_received = None
 
+    def get_role(self):
+        role = self._get_widget(self._tag_role, DEFAULT_ROLE)
+        return str(role or '').strip().lower()
+
     def get_tool_template(self):
-        return _TOOL_TEMPLATE
+        template = dict(_TOOL_TEMPLATE)
+        role = self.get_role()
+        if role:
+            template['role'] = role
+            template['description'] = (
+                f'{_TOOL_TEMPLATE["description"]} This node notifies: {role}.')
+        return template
 
     def add_node(self, parent, node_id, pos=None, opencv_setting_dict=None,
                  callback=None):
@@ -180,6 +201,7 @@ class Node(BaseNode):
         self._tag_url = tag + ':UrlValue'
         self._tag_type = tag + ':TypeValue'
         self._tag_title = tag + ':TitleValue'
+        self._tag_role = tag + ':RoleValue'
         self._tag_status = tag + ':StatusValue'
         self._tag_received = tag + ':ReceivedValue'
 
@@ -190,6 +212,18 @@ class Node(BaseNode):
                 attribute_type=dpg.mvNode_Attr_Input,
             ):
                 dpg.add_text(tag=tag_in_val, default_value='Agent / trigger JSON')
+
+            with dpg.node_attribute(
+                tag=tag + ':RoleAttr',
+                attribute_type=dpg.mvNode_Attr_Static,
+            ):
+                dpg.add_combo(
+                    tag=self._tag_role,
+                    label='Role',
+                    items=ROLE_SUGGESTIONS,
+                    default_value=DEFAULT_ROLE,
+                    width=w - 60,
+                )
 
             with dpg.node_attribute(
                 tag=tag + ':TypeAttr',
@@ -276,7 +310,8 @@ class Node(BaseNode):
             return {}
         actions = data.get('actions')
         if isinstance(actions, dict):
-            action = actions.get('Ntfy')
+            role = self.get_role()
+            action = actions.get(role) if role else actions.get('Ntfy')
             return action if isinstance(action, dict) else {}
 
         # Plain boolean trigger: fire on the rising edge only.
@@ -357,7 +392,7 @@ class Node(BaseNode):
         tag = self.tag_node_name
         pos = dpg.get_item_pos(tag)
         d = {'ver': self._ver, 'pos': pos}
-        for k in (self._tag_url, self._tag_type, self._tag_title):
+        for k in (self._tag_url, self._tag_type, self._tag_title, self._tag_role):
             try:
                 d[k] = dpg_get_value(k)
             except (SystemError, AttributeError):
@@ -365,7 +400,7 @@ class Node(BaseNode):
         return d
 
     def set_setting_dict(self, node_id, setting_dict):
-        for k in (self._tag_url, self._tag_type, self._tag_title):
+        for k in (self._tag_url, self._tag_type, self._tag_title, self._tag_role):
             if k in setting_dict:
                 try:
                     dpg_set_value(k, setting_dict[k])

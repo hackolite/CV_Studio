@@ -80,43 +80,75 @@ class TestLayaPolicy:
         assert classify(0.80, 0.10) == 'high'
         assert classify(1.50, 0.10) == 'urgent'
 
-    def test_first_sample_learns_without_notifying(self):
+    def test_generic_variable_first_sample_learns_without_notifying(self):
         policy = agent_mod.LayaPolicy()
-        decision, action = policy.decide(
-            {'input_0': {'temp1_celsius': 12}}, 0.10, 10, now=0)
-        assert action is None
+        decision, alerts = policy.decide({'input_0': {'foo': 12}}, 0.10, 10, now=0)
+        assert alerts == []
         assert decision['notify'] is False
-        assert decision['observations'][0]['status'] == 'learning'
+        assert decision['observations'][0]['level'] is None
 
-    def test_small_change_sends_nothing_big_change_notifies(self):
+    def test_generic_variable_small_change_nothing_big_change_notifies(self):
         policy = agent_mod.LayaPolicy()
-        policy.decide({'input_0': {'temp1_celsius': 12}}, 0.10, 10, now=0)
+        policy.decide({'input_0': {'foo': 12}}, 0.10, 10, now=0)
 
-        _, action = policy.decide({'input_0': {'temp1_celsius': 12.5}}, 0.10, 10, now=1)
-        assert action is None
+        _, alerts = policy.decide({'input_0': {'foo': 12.5}}, 0.10, 10, now=1)
+        assert alerts == []
 
-        _, action = policy.decide({'input_0': {'temp1_celsius': 17}}, 0.10, 10, now=2)
-        assert action is not None
-        assert action['type'] == 'default'
-        assert action['title'] == 'temp1_celsius'
-        assert 'rose to 17.0' in action['message']
+        _, alerts = policy.decide({'input_0': {'foo': 17}}, 0.10, 10, now=2)
+        assert len(alerts) == 1
+        assert alerts[0]['type'] == 'default'
+        assert alerts[0]['roles'] == [agent_mod.ANY_ROLE]
+        assert 'rose to 17.0' in alerts[0]['message']
+
+    def test_temperature_rule_absolute_thresholds(self):
+        policy = agent_mod.LayaPolicy()
+        for value, expected in ((12, None), (13, None), (17, None),
+                                (36, 'default'), (46, 'high'), (65, 'urgent'),
+                                (-6, 'high')):
+            policy.reset()
+            _, alerts = policy.decide(
+                {'input_0': {'temp1_celsius': value}}, 0.10, 0, now=0)
+            got = alerts[0]['type'] if alerts else None
+            assert got == expected, (value, got)
+        assert alerts[0]['roles'] == ['mairie', 'samu']
+        assert alerts[0]['domain'] == 'temperature'
+        assert 'grand froid' in alerts[0]['message']
+
+    @pytest.mark.parametrize('variable, value, expected_type, expected_roles', [
+        ('noise_db', 125, 'urgent', ['pompiers', 'police']),
+        ('noise_db', 90, 'default', ['police', 'mairie']),
+        ('pm10', 85, 'high', ['prefecture', 'mairie']),
+        ('pm2_5', 20, 'low', ['mairie']),
+        ('co_ppm', 250, 'urgent', ['pompiers', 'samu']),
+        ('co2', 2500, 'high', ['gestionnaire']),
+        ('aqi', 320, 'urgent', ['samu', 'prefecture']),
+        ('lux', 0.5, 'default', ['mairie']),
+        ('gas_ppm', 1200, 'urgent', ['pompiers']),
+    ])
+    def test_domain_rules(self, variable, value, expected_type, expected_roles):
+        policy = agent_mod.LayaPolicy()
+        _, alerts = policy.decide({'input_0': {variable: value}}, 0.10, 0, now=0)
+        assert alerts[0]['type'] == expected_type
+        assert alerts[0]['roles'] == expected_roles
+
+    def test_luminosity_sudden_spike_goes_to_police(self):
+        policy = agent_mod.LayaPolicy()
+        policy.decide({'input_0': {'lux': 50}}, 0.10, 0, now=0)
+        _, alerts = policy.decide({'input_0': {'lux': 400}}, 0.10, 0, now=1)
+        assert alerts[0]['type'] == 'high'
+        assert alerts[0]['roles'] == ['police']
 
     def test_cooldown_suppresses_unless_more_severe(self):
         policy = agent_mod.LayaPolicy()
-        policy.decide({'input_0': {'t': 12}}, 0.10, 10, now=0)
-        _, first = policy.decide({'input_0': {'t': 14}}, 0.10, 10, now=1)
-        assert first['type'] == 'low'
+        _, first = policy.decide({'input_0': {'noise_db': 72}}, 0.10, 10, now=0)
+        assert first[0]['type'] == 'low'
 
-        decision, repeat = policy.decide({'input_0': {'t': 14.2}}, 0.10, 10, now=2)
-        assert repeat is None
+        decision, repeat = policy.decide({'input_0': {'noise_db': 73}}, 0.10, 10, now=2)
+        assert repeat == []
         assert 'cooldown' in decision['suppressed']
 
-        _, escalated = policy.decide({'input_0': {'t': 40}}, 0.10, 10, now=3)
-        assert escalated is not None
-        assert escalated['type'] == 'urgent'
-
-        _, after = policy.decide({'input_0': {'t': 40}}, 0.10, 10, now=20)
-        assert after is not None or policy.baselines['t'] > 12
+        _, escalated = policy.decide({'input_0': {'noise_db': 130}}, 0.10, 10, now=3)
+        assert escalated[0]['type'] == 'urgent'
 
     def test_metadata_and_bool_keys_are_ignored(self):
         items = agent_mod.numeric_items(
@@ -124,13 +156,51 @@ class TestLayaPolicy:
              'BOOL': True, 'name': 'x'})
         assert items == {'temp': 12.0}
 
-    def test_highest_severity_variable_wins(self):
+    def test_alerts_sorted_most_severe_first(self):
         policy = agent_mod.LayaPolicy()
-        policy.decide({'input_0': {'a': 10}, 'input_1': {'b': 10}}, 0.10, 0, now=0)
-        _, action = policy.decide({'input_0': {'a': 12}, 'input_1': {'b': 30}},
-                                  0.10, 0, now=1)
-        assert action['title'] == 'b'
-        assert action['type'] == 'urgent'
+        _, alerts = policy.decide(
+            {'input_0': {'pm10': 55}, 'input_1': {'co_ppm': 250}}, 0.10, 0, now=0)
+        assert [a['variable'] for a in alerts] == ['co_ppm', 'pm10']
+
+
+class TestDispatchAlerts:
+    def _alerts(self):
+        policy = agent_mod.LayaPolicy()
+        _, alerts = policy.decide(
+            {'input_0': {'temp1_celsius': 65}, 'input_1': {'noise_db': 90}},
+            0.10, 0, now=0)
+        return alerts
+
+    def test_role_aware_dispatch(self):
+        tools = [
+            {'tool_name': 'Ntfy', 'role': 'pompiers'},
+            {'tool_name': 'Ntfy', 'role': 'police'},
+            {'tool_name': 'Ntfy', 'role': 'samu'},
+            {'tool_name': 'Ntfy'},
+            {'tool_name': 'Text2Speech'},
+        ]
+        actions = agent_mod.dispatch_alerts(self._alerts(), tools)
+        assert actions['pompiers']['variable'] == 'temp1_celsius'
+        assert actions['pompiers']['type'] == 'urgent'
+        assert actions['police']['variable'] == 'noise_db'
+        assert 'samu' not in actions
+        assert actions['Ntfy']['variable'] == 'temp1_celsius'
+        assert actions['Text2Speech']['text'].startswith('départ de feu probable')
+
+    def test_generic_alert_reaches_every_role(self):
+        policy = agent_mod.LayaPolicy()
+        policy.decide({'input_0': {'foo': 10}}, 0.10, 0, now=0)
+        _, alerts = policy.decide({'input_0': {'foo': 30}}, 0.10, 0, now=1)
+        actions = agent_mod.dispatch_alerts(
+            alerts, [{'tool_name': 'Ntfy', 'role': 'police'}, {'tool_name': 'Buzzer'}])
+        assert set(actions) == {'police', 'Buzzer'}
+
+    def test_without_discovered_tools_keys_by_role(self):
+        actions = agent_mod.dispatch_alerts(self._alerts(), [])
+        assert set(actions) == {'pompiers', 'police', 'mairie', 'Ntfy'}
+
+    def test_no_alert_no_action(self):
+        assert agent_mod.dispatch_alerts([], [{'tool_name': 'Ntfy'}]) == {}
 
 
 class TestSystemOneAgentLoadButton:
@@ -179,14 +249,37 @@ class TestSystemOneAgentLoadButton:
 class TestSystemOneAgentBuildOutput:
     def test_super_json_shape_with_and_without_action(self):
         node = agent_mod.Node()
-        silent = node.build_output({'input_0': {'t': 12}}, 10, 10, now=0)
+        silent = node.build_output({'input_0': {'temp': 12}}, 10, 10, now=0)
         assert silent['agent'] == {'type': 'SystemOneAgent', 'policy': 'laya'}
         assert silent['actions'] == {}
+        assert silent['BOOL'] is False
 
-        loud = node.build_output({'input_0': {'t': 17}}, 10, 10, now=1)
-        assert set(loud['actions']) == {'Ntfy'}
-        assert loud['actions']['Ntfy']['enabled'] is True
-        assert loud['actions']['Ntfy']['type'] in node_ntfy.NTFY_TYPES
+        tools = [{'tool_name': 'Ntfy', 'role': 'pompiers'}]
+        loud = node.build_output({'input_0': {'temp': 70}}, 10, 10, tools, now=1)
+        assert set(loud['actions']) == {'pompiers'}
+        assert loud['actions']['pompiers']['enabled'] is True
+        assert loud['actions']['pompiers']['type'] in node_ntfy.NTFY_TYPES
+        assert loud['BOOL'] is True
+
+    def test_discover_tools_from_result_dict(self):
+        node = agent_mod.Node()
+        node.tag_node_name = '2:SystemOneAgent'
+
+        class Results(dict):
+            pass
+
+        ntfy = node_ntfy.Node()
+        ntfy._get_widget = lambda tag, fallback: 'pompiers' if tag == ntfy._tag_role else fallback
+        ntfy._tag_role = '3:Ntfy:RoleValue'
+        results = Results()
+        results._node_instances = {'3:Ntfy': ntfy, '4:Other': object()}
+        results._node_link_list = [
+            ['2:SystemOneAgent:JSON:Output01', '3:Ntfy:JSON:Input01'],
+            ['2:SystemOneAgent:JSON:Output01', '4:Other:JSON:Input01'],
+        ]
+        tools = node.discover_tools(results)
+        assert tools == [ntfy.get_tool_template()]
+        assert tools[0]['role'] == 'pompiers'
 
 
 # ----------------------------------------------------------------------
@@ -244,6 +337,17 @@ class TestNtfyNodeSend:
             assert node.send({'enabled': True, 'type': 'high', 'message': 'hotter'}) is True
         assert thread.call_count == 2
 
+    def test_role_selects_its_own_action(self):
+        node = self._node()
+        super_json = {'actions': {'pompiers': {'message': 'feu'},
+                                  'Ntfy': {'message': 'generic'}}}
+        assert node._extract_action(super_json)['message'] == 'generic'
+        node._get_widget = lambda tag, fallback: 'pompiers' if tag == node._tag_role else fallback
+        node._tag_role = '3:Ntfy:RoleValue'
+        assert node._extract_action(super_json)['message'] == 'feu'
+        node._get_widget = lambda tag, fallback: 'police' if tag == node._tag_role else fallback
+        assert node._extract_action(super_json) == {}
+
     def test_bool_trigger_fires_on_rising_edge_only(self):
         node = self._node()
         assert node._extract_action({'BOOL': True})['enabled'] is True
@@ -286,15 +390,17 @@ class TestChain:
             return ntfy.update(3, links_ntfy, {}, results, {})['json']
 
         with patch.object(node_ntfy.threading, 'Thread') as thread:
-            assert step(0.0) == {'enabled': False}       # learning baseline
-            assert step(1.0) == {'enabled': False}       # 12 again: nothing
+            assert step(0.0) == {'enabled': False}       # 12 °C: nominal
             base['value'] = 17
+            assert step(1.0) == {'enabled': False}       # 17 °C: still nominal
+            base['value'] = 70
             out = step(2.0)
             assert out['sent'] is True
-            assert out['type'] == 'default'
+            assert out['type'] == 'urgent'
+            assert out['roles'] == ['pompiers']
             assert thread.call_count == 1
             _, kwargs = thread.call_args
             url, headers, body = kwargs['args'][:3]
             assert url == node_ntfy.DEFAULT_URL
-            assert headers['Priority'] == 'default'
-            assert b'temp1_celsius rose to 17.0' in body
+            assert headers['Priority'] == 'urgent'
+            assert 'temp1_celsius = 70.0' in body.decode('utf-8')
