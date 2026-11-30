@@ -23,74 +23,99 @@ Exemple de sortie (Value = 12, Randomness = 2, Period = 1) :
 
 ## Agent › SystemOneAgent
 
-Agent « Système 1 » piloté par un **LLM local** (`laya`) : aucun fournisseur
-cloud, aucune clé API, aucune règle ni seuil codé en dur. La combobox
-**Policy** sélectionne la persona ; `laya` est la première disponible. Le
-bouton **Load laya** charge réellement le modèle (dans un thread) ; tant qu'il
-n'est pas chargé l'agent reste inactif, **Unload** le stoppe.
+Agent « Système 1 » piloté par **[Laya](https://github.com/NandhaKishorM/laya)**
+(Convai Innovations, Apache 2.0), un **modèle de décision local**. Laya n'est
+pas un LLM : c'est un encodeur (ModernBERT / mmBERT) surmonté d'une tête de
+décision, non autorégressif. Il ne génère ni texte ni JSON ; il répond en une
+seule passe (~35 ms GPU, 200–450 ms CPU) à des **questions typées** posées sur
+un **état**, avec des probabilités. Aucun fournisseur cloud, aucune clé API,
+aucune règle ni seuil codé en dur.
 
-| Backend                          | Champ *Model*                                     | Load |
-|----------------------------------|---------------------------------------------------|------|
-| `local (transformers)` (défaut)  | dossier du modèle ou identifiant déjà présent sur disque (cache HF) | charge `AutoModelForCausalLM` + tokenizer (`local_files_only`), GPU si dispo |
-| `server (Ollama / llama.cpp)`    | nom du modèle servi (ex. `laya`)                  | vérifie que *Server URL* (`http://localhost:11434/v1` par défaut, API compatible OpenAI) répond |
+### Installation
 
-**Cooldown** fixe le délai minimum entre deux inférences (1 s minimum). Les
-boutons **+ Add Input / - Remove Input** ajoutent ou retirent des entrées
-JSON ; *JsonInput* et *Decision* affichent l'entrée agrégée et la réponse du
-modèle. Le modèle chargé est mis en cache au niveau du module : un Reload ou
-un second agent réutilise les mêmes poids.
+```bash
+pip install laya          # tire torch, transformers, safetensors, huggingface_hub
+export USE_TF=0           # évite un blocage connu quand TensorFlow est installé
+```
 
-### Comment `laya` devine
+Le nœud positionne lui-même `USE_TF=0` avant l'import. Si le paquet est absent,
+le Status affiche `laya not installed — pip install laya` et rien ne plante.
+Les poids (`convaiinnovations/laya`) sont téléchargés depuis Hugging Face au
+premier **Load**, puis mis en cache (disque par `huggingface_hub`, mémoire au
+niveau du module : **Reload** ne recharge pas un checkpoint déjà résident).
 
-À chaque appel, le modèle reçoit uniquement :
+### Contrôles
 
-- `sensor_data` : les JSON d'entrée bruts (`{"input_0": {"temp1_celsius": 70.0, ...}}`) ;
-- `available_actions` : les nœuds d'action branchés sur la sortie, avec leur
-  **clé** (le *Role* du nœud Ntfy s'il est renseigné, sinon le `tool_name`),
-  leur description et leurs paramètres ;
-- le schéma de réponse attendu.
+| Contrôle        | Rôle                                                                 |
+|-----------------|----------------------------------------------------------------------|
+| Policy          | `laya` (seule policy pour l'instant)                                  |
+| Checkpoint      | `laya` (anglais), `laya-typed-decisions`, `laya-multilingual`         |
+| Load / Reload / Unload | Charge le modèle dans un thread ; agent inactif tant que rien n'est chargé |
+| Threshold       | Seuil de décision 0–1 (défaut 0.5) : un rôle est notifié si P(true) ≥ seuil |
+| Cooldown (s)    | Intervalle minimum entre deux inférences (≥ 1 s)                      |
+| - / + Input     | Ajoute ou retire une entrée JSON (nœuds Demo ou autres capteurs)      |
+| Actions         | Rôles des nœuds Ntfy branchés en sortie, découverts automatiquement   |
+| Status          | Chargement, erreurs, latence de la dernière inférence                 |
+| JsonInput / Decision | Entrées agrégées ; probabilités par rôle et priorité choisie     |
 
-La persona lui demande de **deviner**, à partir du nom et de la valeur de
-chaque variable, ce qu'elle mesure (température, décibels, particules, lux,
-CO/CO₂, indice de qualité de l'air, fréquentation…), si la situation est
-normale, préoccupante ou dangereuse, et quel service prévenir — ou de ne
-**rien** envoyer, ce qui est le cas attendu la plupart du temps. Le modèle ne
-peut adresser que les clés d'action disponibles ; s'il n'y en a aucune, il
-utilise le rôle qu'il aurait prévenu (pompiers, police, samu, mairie,
-gestionnaire, prefecture). Le type de notification (`low`, `default`,
-`high`, `urgent`) traduit l'urgence de réaction.
+Les trois checkpoints sont des alias du SDK (`laya.load('laya-typed-decisions')`
+résout lui-même le sous-dossier `typed-decisions` du dépôt HF). L'état
+« chargé » est persisté dans les settings : au rechargement du projet le nœud
+relance un Load automatiquement.
 
-Exemples de ce qu'on attend de `laya` (ce sont des inférences du modèle, pas
-des règles) :
+### Fonctionnement : State → Questions → Probabilités → Seuil
 
-| Capteurs (nœuds Demo)             | Nœuds Ntfy branchés (Role)            | Inférence attendue |
-|-----------------------------------|---------------------------------------|--------------------|
-| `temp1_celsius` = 12 → 17         | `pompiers`                            | rien : température ordinaire |
-| `temp1_celsius` = 70              | `pompiers`                            | `urgent` pompiers : départ de feu probable |
-| `noise_db` = 92 en soirée         | `police`, `mairie`                    | `default` police (tapage), éventuellement mairie |
-| `noise_db` = 125                  | `police`, `pompiers`                  | `urgent` : détonation / explosion |
-| `pm10` = 85, `aqi` = 160          | `prefecture`, `mairie`                | `high` préfecture (épisode de pollution), `default` mairie |
-| `lux` = 2 sur une rue éclairée    | `mairie`                              | `low`/`default` mairie : éclairage public en panne |
-| `lux` = 50 → 400 la nuit          | `police`                              | `high` police : lumière suspecte |
-| `co_ppm` = 250                    | `pompiers`, `samu`, Text2Speech       | `urgent` pompiers + SAMU, annonce vocale « évacuer » |
-| `co2_ppm` = 1800 dans un magasin  | `gestionnaire`                        | `low` gestionnaire : aérer |
-| `footfall` = 0 en plein samedi    | `gestionnaire`                        | `default` gestionnaire : capteur ou magasin fermé ? |
+1. **State** — le JSON brut des nœuds Input branchés, complété par variable
+   avec la valeur précédente (dernière inférence) et la variation
+   (`previous`, `change`, `trend`), car un encodeur lit mal un nombre isolé.
+   Les entrées sont validées en amont (champs présents, valeurs numériques) :
+   Laya ne signale pas les entrées illisibles.
+2. **Questions** — générées dynamiquement à partir des nœuds d'action
+   branchés, sans rien de spécifique à un domaine :
+   - une question `noul` par rôle Ntfy (champ **Role**, ou `tool_name` si vide)
+     — *Should <role> be notified given these readings?* ;
+   - une question `choice` pour la priorité ntfy (`low` / `default` / `high` /
+     `urgent`, chacune décrite) ;
+   - une question `score` de gravité globale (grille ordinale à 4 niveaux).
+3. **Inférence** — à chaque Cooldown, dans un thread, et seulement si les
+   valeurs ont changé depuis la dernière inférence :
+   `result = agent.predict(state, questions)`, puis lecture de
+   `result["answers"][id]["noul" | "choice" | "score"]`, des `probabilities`
+   et de la `confidence`.
+4. **Décision** — un rôle est retenu si `P(true) ≥ Threshold`. La priorité est
+   l'argmax du `choice`. Le message est un texte court construit à partir des
+   variables et des probabilités (aucune génération). Si aucun rôle ne passe
+   le seuil, `actions` est vide et `BOOL` vaut `false` : rien n'est envoyé.
 
-Sortie (Super JSON) consommée par les nœuds d'action :
+Exemple de sortie (Super JSON, inchangé pour le nœud Ntfy) :
 
 ```json
-{"agent": {"type": "SystemOneAgent", "policy": "laya"},
- "decision": {"assessment": "70 °C en intérieur : départ de feu probable",
-              "rationale": "température incompatible avec un usage normal",
-              "notify": true},
- "actions": {"pompiers": {"enabled": true, "type": "urgent", "title": "Départ de feu",
-                          "message": "temp1_celsius = 70 °C, intervention immédiate"}},
+{"agent": {"type": "SystemOneAgent", "policy": "laya", "checkpoint": "laya"},
+ "decision": {"notify": true, "priority": "high",
+              "priority_probabilities": {"low": 0.05, "default": 0.2, "high": 0.6, "urgent": 0.15},
+              "severity": 2.1, "severity_probabilities": {"0": 0.05, "1": 0.15, "2": 0.45, "3": 0.35},
+              "threshold": 0.5,
+              "roles": {"mairie": 0.31, "pompiers": 0.82},
+              "confidence": {"mairie": 0.62, "pompiers": 0.9}},
+ "actions": {"pompiers": {"enabled": true, "type": "high", "title": "HIGH · pompiers",
+                          "message": "temp1_celsius=17 | P=0.82 | severity 2.1/3",
+                          "probability": 0.82}},
  "BOOL": true}
 ```
 
-`actions` est vide et `BOOL` vaut `false` quand `laya` décide de ne rien
-envoyer. Les actions `enabled: false` ou mal formées sont ignorées, un `type`
-inconnu devient `default`.
+### Limites
+
+- Laya **n'est pas un moteur zero-shot** : il a été entraîné sur des familles
+  de décisions données ; sur des capteurs et des rôles qu'il n'a jamais vus,
+  ses probabilités peuvent être arbitraires.
+- La **calibration est imparfaite** : `P = 0.7` ne signifie pas « 70 % de
+  chances ». Testez sur vos propres données (Demo permet de balayer les
+  valeurs) et **réglez le Threshold** en conséquence ; `laya-multilingual`
+  ou `laya-typed-decisions` peuvent se comporter différemment.
+- Les questions sont formulées en anglais (checkpoint par défaut anglais).
+- Ceci est une démonstration : **ne reliez pas cette chaîne à de vrais
+  services d'urgence** (pompiers, police, SAMU…). Utilisez des topics ntfy
+  privés et des destinataires consentants.
 
 ## Action › Ntfy
 

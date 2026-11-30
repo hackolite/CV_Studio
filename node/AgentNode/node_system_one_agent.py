@@ -1,36 +1,49 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""SystemOneAgent — fast, intuitive agent driven by a *local* LLM (laya).
+"""SystemOneAgent — decision agent backed by the local **laya** model.
 
-No cloud provider, no API key, no rule table. The *Policy* combo selects the
-local model persona (``laya``) and the **Load** button actually loads it:
+laya (Convai Innovations, Apache 2.0, ``pip install laya``) is *not* an LLM:
+it is a non-autoregressive "System One" model — an encoder (ModernBERT-large
+or mmBERT) with a decision head. It generates no text; it answers **typed
+questions** about a *state* in a single forward pass and returns calibrated
+probabilities.
 
-* **local (transformers)** — ``Model`` is a directory or a model id already
-  present on disk (HF cache); loaded in-process with ``transformers``
-  (``AutoModelForCausalLM``), the same way the TinyBERT node loads its model.
-* **server (Ollama / llama.cpp / LM Studio)** — ``Model`` is the model name
-  served by a local OpenAI-compatible endpoint (``Server URL``, default
-  ``http://localhost:11434/v1``). Load only checks the server answers.
+The node therefore never writes rules nor prompts for text generation:
 
-Once loaded, every *Cooldown* seconds the agent sends the raw input JSON plus
-the list of wired action nodes to laya and asks her to **guess** what each
-variable measures, how serious it is and which recipient (role of the Ntfy
-nodes: pompiers, police, samu, mairie, ...) must be notified — or nothing.
+    State      = raw JSON of the wired Input nodes, enriched per variable with
+                 the previous value and the change (an encoder reads a lone
+                 number poorly) and a short textual summary.
+    Questions  = built dynamically from the wired Action nodes:
+                 - one ``noul`` question per Ntfy role ("notify <role>?"),
+                 - one ``choice`` question for the ntfy priority
+                   (low / default / high / urgent),
+                 - one ``score`` question for the overall severity.
+    Decision   = a role is notified only when P(true) >= Threshold; the
+                 priority is the argmax of the choice question. Nothing above
+                 the threshold -> empty ``actions`` and ``BOOL`` false.
 
-Output Super JSON::
+Output Super JSON (consumed unchanged by the Ntfy node)::
 
-    {"agent": {"type": "SystemOneAgent", "policy": "laya"},
-     "decision": {"assessment": "...", "rationale": "...", "notify": true},
-     "actions": {"pompiers": {"enabled": true, "type": "urgent",
+    {"agent": {"type": "SystemOneAgent", "policy": "laya",
+               "checkpoint": "laya"},
+     "decision": {"notify": true, "priority": "high", "threshold": 0.5,
+                  "roles": {"pompiers": 0.81, "mairie": 0.12},
+                  "priority_probabilities": {...}, "severity": 2.1,
+                  "severity_probabilities": {...}, "confidence": {...}},
+     "actions": {"pompiers": {"enabled": true, "type": "high",
                               "title": "...", "message": "..."}},
      "BOOL": true}
 
-When laya decides to stay silent ``actions`` is empty and ``BOOL`` is false.
+Checkpoints (combobox): ``laya`` (English, ModernBERT-large),
+``laya-typed-decisions`` (same repo, ``typed-decisions`` subfolder),
+``laya-multilingual`` (mmBERT, 100+ languages). The names are aliases known to
+``laya.load``; naming a checkpoint selects the classic encoder (not "vega").
 """
 
+import hashlib
 import json
+import os
 import queue
-import re
 import threading
 import time
 
@@ -44,301 +57,309 @@ _AGENT_TYPE = 'SystemOneAgent'
 POLICY_LAYA = 'laya'
 POLICIES = [POLICY_LAYA]
 
-BACKEND_LOCAL = 'local (transformers)'
-BACKEND_SERVER = 'server (Ollama / llama.cpp)'
-BACKENDS = [BACKEND_LOCAL, BACKEND_SERVER]
-
-DEFAULT_MODEL = 'laya'
-DEFAULT_SERVER_URL = 'http://localhost:11434/v1'
-DEFAULT_COOLDOWN_S = 5
-MAX_NEW_TOKENS = 256
-SERVER_TIMEOUT_S = 120
+CHECKPOINT_EN = 'laya'
+CHECKPOINT_TYPED = 'laya-typed-decisions'
+CHECKPOINT_ML = 'laya-multilingual'
+CHECKPOINTS = [CHECKPOINT_EN, CHECKPOINT_TYPED, CHECKPOINT_ML]
 
 NOTIFICATION_TYPES = ['low', 'default', 'high', 'urgent']
-
-# Persona prompts, one per policy. laya is deliberately free of thresholds:
-# the model is expected to rely on its own world knowledge.
-_PERSONAS = {
-    POLICY_LAYA: (
-        "You are laya, a fast and intuitive first responder for a city, a "
-        "retail space or any instrumented place (spatial intelligence). "
-        "You receive raw sensor readings as JSON: variable names and values, "
-        "nothing else. Guess, like an expert would at a glance, what each "
-        "variable measures from its name (temperature, decibels, particulate "
-        "matter, luminosity, CO/CO2, air-quality index, footfall, humidity, "
-        "...), whether the value is normal, concerning or dangerous for that "
-        "kind of measurement and context, and which service should be told: "
-        "firefighters (pompiers) for fire, smoke, gas, dangerous CO; police "
-        "for noise disturbance, explosions, suspicious light or motion; "
-        "emergency medical (samu) for life-threatening heat, cold or air; "
-        "city hall / facility manager (mairie, gestionnaire) for comfort, "
-        "lighting, ventilation or moderate pollution; prefecture for "
-        "large-scale pollution episodes. Most readings are ordinary: in that "
-        "case send NOTHING. Only notify when a reasonable responder would "
-        "act. Choose the notification type among low, default, high, urgent "
-        "according to how quickly someone must react. Be decisive and brief. "
-        "Return ONLY a single valid JSON object matching the required schema "
-        "— no markdown fences, no commentary."
-    ),
+PRIORITY_CRITERIA = {
+    'low': 'routine information, nobody needs to react now',
+    'default': 'worth a look within the hour',
+    'high': 'someone should react within minutes',
+    'urgent': 'immediate danger, react right now',
 }
+SEVERITY_LEVELS = [
+    'normal: the readings are ordinary for this kind of measurement',
+    'noteworthy: unusual but harmless',
+    'concerning: degraded or risky situation',
+    'critical: dangerous situation requiring an emergency response',
+]
+QID_PRIORITY = 'priority'
+QID_SEVERITY = 'severity'
+QID_ROLE_PREFIX = 'notify_'
 
-_RESPONSE_SCHEMA = {
-    "agent": {"type": _AGENT_TYPE, "policy": POLICY_LAYA},
-    "decision": {
-        "assessment": "<one sentence: what the sensors say>",
-        "rationale": "<one sentence: why you notify or stay silent>",
-        "notify": "<boolean>",
-    },
-    "actions": {
-        "<action_key>": {
-            "enabled": True,
-            "type": "<low | default | high | urgent>",
-            "title": "<short title>",
-            "message": "<one-line message for the recipient, same language as variable names>",
-        }
-    },
-}
+DEFAULT_THRESHOLD = 0.5
+DEFAULT_COOLDOWN_S = 5
+INSTALL_HINT = 'laya not installed — pip install laya'
 
-# Module-level cache so several agents (or a reload) reuse the same weights.
+# Loaded models, keyed by checkpoint name, so Reload / a second agent reuse
+# the same weights instead of reloading them.
 _MODEL_CACHE = {}
 _MODEL_CACHE_LOCK = threading.Lock()
 
 
 # ----------------------------------------------------------------------
-# Local backends (run in worker threads)
+# laya SDK access (worker threads)
 # ----------------------------------------------------------------------
 
-def _load_transformers_model(model_path):
-    """Load (or fetch from cache) a causal LM with ``transformers``."""
-    with _MODEL_CACHE_LOCK:
-        if model_path in _MODEL_CACHE:
-            return _MODEL_CACHE[model_path]
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        local_files_only=True,
-        torch_dtype=torch.float16 if device == 'cuda' else torch.float32,
-    ).to(device)
-    model.eval()
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    bundle = {'tokenizer': tokenizer, 'model': model, 'device': device}
-    with _MODEL_CACHE_LOCK:
-        _MODEL_CACHE[model_path] = bundle
-    return bundle
-
-
-def _messages_to_prompt(tokenizer, messages):
-    """Use the model chat template when it has one, else a plain transcript."""
-    template = getattr(tokenizer, 'chat_template', None)
-    if template:
-        return tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True)
-    lines = [f"{m['role'].upper()}: {m['content']}" for m in messages]
-    lines.append('ASSISTANT:')
-    return '\n'.join(lines)
-
-
-def _transformers_generate(bundle, messages):
-    import torch
-
-    tokenizer, model = bundle['tokenizer'], bundle['model']
-    prompt = _messages_to_prompt(tokenizer, messages)
-    inputs = tokenizer(prompt, return_tensors='pt').to(bundle['device'])
-    with torch.no_grad():
-        output = model.generate(
-            **inputs,
-            max_new_tokens=MAX_NEW_TOKENS,
-            do_sample=False,
-            pad_token_id=tokenizer.pad_token_id,
-        )
-    generated = output[0][inputs['input_ids'].shape[-1]:]
-    return tokenizer.decode(generated, skip_special_tokens=True)
-
-
-def _server_ping(server_url):
-    import requests
-
-    response = requests.get(server_url.rstrip('/') + '/models', timeout=5)
-    response.raise_for_status()
-    return [m.get('id') for m in response.json().get('data', [])
-            if isinstance(m, dict)]
-
-
-def _server_generate(server_url, model_name, messages):
-    import requests
-
-    response = requests.post(
-        server_url.rstrip('/') + '/chat/completions',
-        json={
-            'model': model_name,
-            'messages': messages,
-            'temperature': 0,
-            'max_tokens': MAX_NEW_TOKENS,
-            'stream': False,
-        },
-        timeout=SERVER_TIMEOUT_S,
-    )
-    response.raise_for_status()
-    choices = response.json().get('choices') or []
-    if not choices:
-        raise RuntimeError('empty response from server')
-    return choices[0].get('message', {}).get('content', '')
-
-
-def _load_worker(result_queue, backend, model_name, server_url):
-    """Load the model (or check the server) and report through the queue."""
+def _import_laya():
+    """Import laya lazily; ``USE_TF=0`` avoids the TensorFlow import crash."""
+    os.environ.setdefault('USE_TF', '0')
     try:
-        if backend == BACKEND_SERVER:
-            models = _server_ping(server_url)
-            if models and model_name not in models:
-                result_queue.put({'loaded': True,
-                                  'warning': f'{model_name} not in {models}'})
-            else:
-                result_queue.put({'loaded': True})
-        else:
-            _load_transformers_model(model_name)
-            result_queue.put({'loaded': True})
-    except Exception as exc:  # reported in the GUI
-        result_queue.put({'error': f'{type(exc).__name__}: {exc}'})
+        import laya
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(INSTALL_HINT) from exc
+    return laya
 
 
-def _infer_worker(result_queue, backend, model_name, server_url, messages):
-    """Run one inference on the local model and report through the queue."""
+def load_model(checkpoint):
+    """``laya.load(checkpoint)`` with a module-level cache."""
+    if checkpoint not in CHECKPOINTS:
+        raise ValueError(f'unknown checkpoint {checkpoint!r}')
+    with _MODEL_CACHE_LOCK:
+        model = _MODEL_CACHE.get(checkpoint)
+    if model is not None:
+        return model
+    laya = _import_laya()
+    model = laya.load(checkpoint)
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE[checkpoint] = model
+    return model
+
+
+def _load_worker(result_queue, checkpoint):
     try:
-        if backend == BACKEND_SERVER:
-            text = _server_generate(server_url, model_name, messages)
+        model = load_model(checkpoint)
+        result_queue.put({'model': model})
+    except Exception as exc:  # reported in the GUI status
+        result_queue.put({'error': _error_text(exc)})
+
+
+def _infer_worker(result_queue, model, state, questions):
+    try:
+        started = time.time()
+        result = model.predict(state, questions)
+        result_queue.put({'result': result,
+                          'latency_ms': int((time.time() - started) * 1000)})
+    except Exception as exc:  # reported in the GUI status
+        result_queue.put({'error': _error_text(exc)})
+
+
+def _error_text(exc):
+    text = str(exc) or type(exc).__name__
+    return text if isinstance(exc, RuntimeError) else f'{type(exc).__name__}: {text}'
+
+
+# ----------------------------------------------------------------------
+# State / questions / decision (pure functions, unit-tested)
+# ----------------------------------------------------------------------
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def extract_values(aggregated):
+    """Numeric variables of the wired inputs: ``{name: value}``.
+
+    Non-numeric fields and timestamps are not readings and are dropped.
+    """
+    values = {}
+    for input_key in sorted(aggregated):
+        payload = aggregated[input_key]
+        if not isinstance(payload, dict):
+            continue
+        # A payload naming its own variable (Demo node: {"variable": "t",
+        # "t": 12, "value": 12, "base": 12}) carries one reading, not three.
+        named = payload.get('variable')
+        if isinstance(named, str) and _is_number(payload.get(named)):
+            values[named] = float(payload[named])
+            continue
+        for name, value in payload.items():
+            if name == 'timestamp' or not _is_number(value):
+                continue
+            values[str(name)] = float(value)
+    return values
+
+
+def build_state(aggregated, previous_values):
+    """State handed to laya, plus the list of validation problems.
+
+    Every numeric variable gets its previous value and change so the encoder
+    sees a trend rather than a lone number; a one-line summary repeats the
+    same facts as text.
+    """
+    problems = []
+    values = extract_values(aggregated)
+    for input_key, payload in sorted(aggregated.items()):
+        if not isinstance(payload, dict):
+            problems.append(f'{input_key}: not a JSON object')
+        elif not extract_values({input_key: payload}):
+            problems.append(f'{input_key}: no numeric variable')
+    readings = {}
+    summary = []
+    for name, value in values.items():
+        previous = previous_values.get(name)
+        entry = {'value': value}
+        if previous is None:
+            line = f'{name} = {value:g}'
         else:
-            text = _transformers_generate(_load_transformers_model(model_name),
-                                          messages)
-        result_queue.put({'text': text})
-    except Exception as exc:  # reported in the GUI
-        result_queue.put({'error': f'{type(exc).__name__}: {exc}'})
+            change = value - previous
+            entry['previous'] = previous
+            entry['change'] = round(change, 6)
+            entry['trend'] = ('rising' if change > 0 else
+                              'falling' if change < 0 else 'stable')
+            line = f'{name} = {value:g} (previous {previous:g}, change {change:+g})'
+        readings[name] = entry
+        summary.append(line)
+    state = {
+        'summary': '; '.join(summary) if summary else 'no numeric reading',
+        'readings': readings,
+        'inputs': aggregated,
+    }
+    return state, values, problems
 
-
-# ----------------------------------------------------------------------
-# Prompt / response helpers (pure functions, unit-tested)
-# ----------------------------------------------------------------------
 
 def describe_actions(tools):
-    """Describe the wired action nodes so the LLM can address them.
-
-    Each entry carries the ``key`` the LLM must use in ``actions``: the node
-    ``role`` when it declares one, otherwise its ``tool_name``.
-    """
+    """Wired action nodes with the ``key`` used in ``actions`` (role or tool)."""
     described = []
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
-        name = tool.get('tool_name') or 'action'
+        name = str(tool.get('tool_name') or 'action')
         role = str(tool.get('role') or '').strip().lower()
         described.append({
             'key': role or name,
             'tool': name,
             'role': role or None,
-            'description': tool.get('description', ''),
-            'parameters': tool.get('parameters', {}),
+            'description': str(tool.get('description', '')),
         })
     return described
 
 
-def build_messages(policy, data, tools):
-    persona = _PERSONAS.get(policy, _PERSONAS[POLICY_LAYA])
-    actions = describe_actions(tools)
-    keys = [a['key'] for a in actions]
-    schema = json.loads(json.dumps(_RESPONSE_SCHEMA))
-    schema['agent']['policy'] = policy
-    if keys:
-        template = schema['actions'].pop('<action_key>')
-        for key in keys:
-            schema['actions'][key] = template
-    instruction = (
-        'Infer what each variable measures from its name and value. '
-        'Decide whether anyone must be notified. '
-    )
-    if keys:
-        instruction += (
-            'Use ONLY these action keys: ' + ', '.join(keys) + '. '
-            'Address an action only if its role (or tool) is the right '
-            'recipient for what you detected; leave the others out. '
-        )
-    else:
-        instruction += (
-            'No action node is wired: key actions by the recipient role you '
-            'would notify (pompiers, police, samu, mairie, gestionnaire, '
-            'prefecture). '
-        )
-    instruction += (
-        'If nothing deserves a notification, return "actions": {} and '
-        '"notify": false. For a Text2Speech action also add a "text" field. '
-        'Return a single JSON object matching response_schema exactly.'
-    )
-    user_content = {
-        'sensor_data': data,
-        'available_actions': actions,
-        'response_schema': schema,
-        'instruction': instruction,
+def build_questions(tools):
+    """Typed laya questions for the wired actions; ``(questions, role_keys)``."""
+    questions = {}
+    role_keys = []
+    for action in describe_actions(tools):
+        key = action['key']
+        if key in role_keys:
+            continue
+        role_keys.append(key)
+        recipient = key.replace('_', ' ')
+        questions[QID_ROLE_PREFIX + key] = {
+            'type': 'noul',
+            'instructions': (
+                f'Given these sensor readings, should "{recipient}" be '
+                f'notified right now?'
+            ),
+            'criteria': {
+                'false': f'No. Nothing in these readings concerns {recipient}.',
+                'true': f'Yes. These readings call for notifying {recipient}.',
+            },
+        }
+    questions[QID_PRIORITY] = {
+        'type': 'choice',
+        'instructions': (
+            'If someone had to be notified about these sensor readings, '
+            'which notification priority fits?'
+        ),
+        'criteria': dict(PRIORITY_CRITERIA),
     }
-    return [
-        {'role': 'system', 'content': persona},
-        {'role': 'user', 'content': json.dumps(user_content, ensure_ascii=False)},
-    ]
-
-
-def _extract_json(text):
-    """Return the first JSON object found in ``text`` (fences tolerated)."""
-    if not isinstance(text, str):
-        return None
-    cleaned = re.sub(r'```(?:json)?', '', text).strip()
-    try:
-        return json.loads(cleaned)
-    except ValueError:
-        pass
-    start = cleaned.find('{')
-    end = cleaned.rfind('}')
-    if start < 0 or end <= start:
-        return None
-    try:
-        return json.loads(cleaned[start:end + 1])
-    except ValueError:
-        return None
-
-
-def parse_response(text):
-    """Parse the LLM output and normalise it into the Super JSON layout."""
-    parsed = _extract_json(text)
-    if not isinstance(parsed, dict):
-        return None
-    actions = parsed.get('actions')
-    if not isinstance(actions, dict):
-        actions = {}
-    actions = {
-        str(key): value for key, value in actions.items()
-        if isinstance(value, dict) and value.get('enabled', True)
+    questions[QID_SEVERITY] = {
+        'type': 'score',
+        'instructions': 'How severe is the situation described by these sensor readings?',
+        'criteria': list(SEVERITY_LEVELS),
     }
-    for value in actions.values():
-        if value.get('type') not in NOTIFICATION_TYPES:
-            value['type'] = 'default'
-        value['enabled'] = True
-    decision = parsed.get('decision')
-    if not isinstance(decision, dict):
-        decision = {}
-    description = parsed.get('description')
-    if description and 'rationale' not in decision:
-        decision['rationale'] = description
-    decision['notify'] = bool(actions)
-    agent = parsed.get('agent') if isinstance(parsed.get('agent'), dict) else {}
-    agent['type'] = _AGENT_TYPE
+    return questions, role_keys
+
+
+def values_fingerprint(values):
+    """Hash of the current readings; identical readings skip the inference."""
+    return hashlib.md5(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def _answer(answers, qid, expected_type):
+    answer = answers.get(qid)
+    if not isinstance(answer, dict):
+        raise ValueError(f'missing answer {qid!r}')
+    if answer.get('type', expected_type) != expected_type:
+        raise ValueError(f'answer {qid!r}: expected {expected_type}, got {answer.get("type")!r}')
+    return answer
+
+
+def build_message(values, probability, severity):
+    parts = [f'{name}={value:g}' for name, value in values.items()]
+    text = ', '.join(parts) if parts else 'no reading'
+    text += f' | P={probability:.2f}'
+    if severity is not None:
+        text += f' | severity {severity:.1f}/{len(SEVERITY_LEVELS) - 1}'
+    return text
+
+
+def decide(result, role_keys, values, threshold, checkpoint):
+    """Turn a ``predict`` result into the Super JSON. Raises ValueError if malformed."""
+    if not isinstance(result, dict) or not isinstance(result.get('answers'), dict):
+        raise ValueError('predict() returned no "answers" dict')
+    answers = result['answers']
+
+    priority_answer = _answer(answers, QID_PRIORITY, 'choice')
+    priority = priority_answer.get('choice')
+    if priority not in NOTIFICATION_TYPES:
+        raise ValueError(f'priority answer {priority!r} not in {NOTIFICATION_TYPES}')
+    priority_probs = priority_answer.get('probabilities', {})
+
+    severity = None
+    severity_probs = {}
+    if QID_SEVERITY in answers:
+        severity_answer = _answer(answers, QID_SEVERITY, 'score')
+        severity = severity_answer.get('score')
+        if not _is_number(severity):
+            raise ValueError('severity answer has no numeric score')
+        severity_probs = severity_answer.get('probabilities', {})
+
+    roles = {}
+    confidence = {}
+    for key in role_keys:
+        answer = _answer(answers, QID_ROLE_PREFIX + key, 'noul')
+        probability = answer.get('noul')
+        if not _is_number(probability):
+            raise ValueError(f'role {key!r}: no P(true)')
+        roles[key] = round(float(probability), 4)
+        confidence[key] = answer.get('answer_confidence', answer.get('confidence'))
+
+    actions = {}
+    for key, probability in roles.items():
+        if probability >= threshold:
+            actions[key] = {
+                'enabled': True,
+                'type': priority,
+                'title': f'{priority.upper()} · {key}',
+                'message': build_message(values, probability, severity),
+                'probability': probability,
+            }
     return {
-        'agent': agent,
-        'decision': decision,
+        'agent': {'type': _AGENT_TYPE, 'policy': POLICY_LAYA,
+                  'checkpoint': checkpoint},
+        'decision': {
+            'notify': bool(actions),
+            'priority': priority,
+            'priority_probabilities': priority_probs,
+            'severity': severity,
+            'severity_probabilities': severity_probs,
+            'threshold': threshold,
+            'roles': roles,
+            'confidence': confidence,
+        },
         'actions': actions,
         'BOOL': bool(actions),
     }
+
+
+def format_decision(output):
+    decision = output.get('decision', {})
+    lines = []
+    for key, probability in decision.get('roles', {}).items():
+        mark = '>>' if key in output.get('actions', {}) else '  '
+        lines.append(f'{mark} {key}: P={probability:.2f}')
+    lines.append(f'priority: {decision.get("priority")} '
+                 + json.dumps(decision.get('priority_probabilities', {})))
+    if decision.get('severity') is not None:
+        lines.append(f'severity: {decision["severity"]:.2f}')
+    lines.append(f'threshold: {decision.get("threshold")} -> '
+                 + ('NOTIFY ' + ', '.join(output.get('actions', {}))
+                    if output.get('BOOL') else 'nothing to send'))
+    return '\n'.join(lines)
 
 
 # ----------------------------------------------------------------------
@@ -361,7 +382,7 @@ class FactoryNode:
 
 
 class Node(BaseNode):
-    _ver = '0.1.0'
+    _ver = '0.2.0'
     node_label = _AGENT_TYPE
     node_tag = _AGENT_TYPE
 
@@ -376,15 +397,20 @@ class Node(BaseNode):
         self.num_inputs = 1
 
         self._policy_name = POLICY_LAYA
-        self._loaded = False
+        self._checkpoint = CHECKPOINT_EN
+        self._model = None
         self._loading = False
         self._state = 'READY'  # READY | RUNNING | COOLDOWN
         self._queue = queue.Queue()
         self._thread = None
         self._cooldown_start = 0.0
         self._cooldown_s = DEFAULT_COOLDOWN_S
+        self._threshold = DEFAULT_THRESHOLD
         self._last_output = {}
         self._last_tools = []
+        self._last_fingerprint = None
+        self._previous_values = {}
+        self._pending = None  # (role_keys, values, checkpoint) of the running call
         self._last_json_input_text = None
         self._last_tools_text = None
         self._show_json_input = True
@@ -392,9 +418,8 @@ class Node(BaseNode):
 
         self._tag_policy = None
         self._tag_load_btn = None
-        self._tag_backend = None
-        self._tag_model = None
-        self._tag_server = None
+        self._tag_checkpoint = None
+        self._tag_threshold = None
         self._tag_cooldown = None
         self._tag_json_input = None
         self._tag_summary = None
@@ -420,9 +445,8 @@ class Node(BaseNode):
 
         self._tag_policy = tag + ':PolicyValue'
         self._tag_load_btn = tag + ':LoadPolicyBtn'
-        self._tag_backend = tag + ':BackendValue'
-        self._tag_model = tag + ':ModelValue'
-        self._tag_server = tag + ':ServerValue'
+        self._tag_checkpoint = tag + ':CheckpointValue'
+        self._tag_threshold = tag + ':ThresholdValue'
         self._tag_cooldown = tag + ':CooldownValue'
         self._tag_json_input = tag + ':JsonInputValue'
         self._tag_summary = tag + ':SummaryValue'
@@ -433,7 +457,6 @@ class Node(BaseNode):
 
         with dpg.node(tag=tag, parent=parent, label=self.node_label, pos=pos):
 
-            # ── Policy + Load ────────────────────────────────────────────
             with dpg.node_attribute(tag=tag + ':PolicyAttr',
                                     attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_combo(
@@ -444,6 +467,14 @@ class Node(BaseNode):
                     width=w - 70,
                     callback=self._cb_policy_changed,
                 )
+                dpg.add_combo(
+                    tag=self._tag_checkpoint,
+                    label='Checkpoint',
+                    items=CHECKPOINTS,
+                    default_value=CHECKPOINT_EN,
+                    width=w - 70,
+                    callback=self._cb_checkpoint_changed,
+                )
                 dpg.add_button(
                     tag=self._tag_load_btn,
                     label=self._load_label(),
@@ -451,35 +482,17 @@ class Node(BaseNode):
                     callback=self._cb_load_policy,
                 )
 
-            # ── Local model ──────────────────────────────────────────────
-            with dpg.node_attribute(tag=tag + ':BackendAttr',
+            with dpg.node_attribute(tag=tag + ':ThresholdAttr',
                                     attribute_type=dpg.mvNode_Attr_Static):
-                dpg.add_combo(
-                    tag=self._tag_backend,
-                    label='Backend',
-                    items=BACKENDS,
-                    default_value=BACKEND_LOCAL,
-                    width=w - 70,
-                    callback=self._cb_backend_changed,
+                dpg.add_slider_float(
+                    tag=self._tag_threshold,
+                    label='Threshold',
+                    default_value=self._threshold,
+                    min_value=0.0,
+                    max_value=1.0,
+                    format='%.2f',
+                    width=w - 110,
                 )
-                dpg.add_input_text(
-                    tag=self._tag_model,
-                    label='Model',
-                    hint='path or model name',
-                    default_value=DEFAULT_MODEL,
-                    width=w - 70,
-                )
-                dpg.add_input_text(
-                    tag=self._tag_server,
-                    label='Server URL',
-                    default_value=DEFAULT_SERVER_URL,
-                    width=w - 70,
-                    show=False,
-                )
-
-            # ── Cooldown ─────────────────────────────────────────────────
-            with dpg.node_attribute(tag=tag + ':CooldownAttr',
-                                    attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_slider_int(
                     tag=self._tag_cooldown,
                     label='Cooldown (s)',
@@ -489,7 +502,6 @@ class Node(BaseNode):
                     width=w - 110,
                 )
 
-            # ── JsonInput (collapsible) ──────────────────────────────────
             with dpg.node_attribute(tag=tag + ':JsonInputAttr',
                                     attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_button(label='JsonInput', width=w,
@@ -504,7 +516,6 @@ class Node(BaseNode):
                     show=self._show_json_input,
                 )
 
-            # ── Decision (collapsible) ───────────────────────────────────
             with dpg.node_attribute(tag=tag + ':SummaryAttr',
                                     attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_button(label='Decision', width=w,
@@ -519,13 +530,11 @@ class Node(BaseNode):
                     show=self._show_summary,
                 )
 
-            # ── Discovered actions ───────────────────────────────────────
             with dpg.node_attribute(tag=tag + ':ToolsAttr',
                                     attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_text(tag=self._tag_tools,
                              default_value='Actions: (none wired)')
 
-            # ── Add / Remove input ───────────────────────────────────────
             with dpg.node_attribute(tag=tag + ':InputMgmt',
                                     attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_button(label='+ Add Input', width=w,
@@ -533,7 +542,6 @@ class Node(BaseNode):
                 dpg.add_button(label='- Remove Input', width=w,
                                callback=self._cb_remove_input)
 
-            # ── Status / output ──────────────────────────────────────────
             with dpg.node_attribute(tag=tag + ':StatusAttr',
                                     attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_text(tag=self._tag_status,
@@ -590,11 +598,19 @@ class Node(BaseNode):
             return fallback
         if isinstance(fallback, str):
             return value if isinstance(value, str) else fallback
+        if isinstance(fallback, (int, float)):
+            return value if _is_number(value) else fallback
         return value if value is not None else fallback
 
     def _set_status(self, text):
         try:
             dpg_set_value(self._tag_status, text)
+        except (SystemError, AttributeError):
+            pass
+
+    def _set_summary(self, text):
+        try:
+            dpg_set_value(self._tag_summary, text)
         except (SystemError, AttributeError):
             pass
 
@@ -614,28 +630,31 @@ class Node(BaseNode):
         self._show_summary = not self._show_summary
         self._set_show(self._tag_summary, self._show_summary)
 
-    def _cb_backend_changed(self, sender=None, app_data=None, user_data=None):
-        self._set_show(self._tag_server, app_data == BACKEND_SERVER)
-        if self._loaded:
-            self._unload()
+    # ------------------------------------------------------------------
+    # Policy / checkpoint / Load button
+    # ------------------------------------------------------------------
 
-    # ------------------------------------------------------------------
-    # Policy / Load button
-    # ------------------------------------------------------------------
+    @property
+    def _loaded(self):
+        return self._model is not None
 
     def _current_policy_name(self):
-        name = self._widget(self._tag_policy, POLICY_LAYA)
-        return name if name in _PERSONAS else POLICY_LAYA
+        name = self._widget(self._tag_policy, self._policy_name)
+        return name if name in POLICIES else POLICY_LAYA
 
-    def _backend(self):
-        backend = self._widget(self._tag_backend, BACKEND_LOCAL)
-        return backend if backend in BACKENDS else BACKEND_LOCAL
+    def _current_checkpoint(self):
+        name = self._widget(self._tag_checkpoint, self._checkpoint)
+        return name if name in CHECKPOINTS else CHECKPOINT_EN
 
-    def _model_name(self):
-        return self._widget(self._tag_model, DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    def _read_threshold(self):
+        value = self._widget(self._tag_threshold, self._threshold)
+        self._threshold = min(max(float(value), 0.0), 1.0)
+        return self._threshold
 
-    def _server_url(self):
-        return self._widget(self._tag_server, DEFAULT_SERVER_URL).strip() or DEFAULT_SERVER_URL
+    def _read_cooldown(self):
+        value = self._widget(self._tag_cooldown, self._cooldown_s)
+        self._cooldown_s = max(1, int(value))
+        return self._cooldown_s
 
     def _load_label(self):
         name = self._current_policy_name()
@@ -651,38 +670,42 @@ class Node(BaseNode):
             pass
 
     def _cb_policy_changed(self, sender=None, app_data=None, user_data=None):
-        # Selecting a persona does not activate it: the user must press Load.
         if app_data != self._policy_name and (self._loaded or self._loading):
             self._unload()
-        self._policy_name = app_data if app_data in _PERSONAS else POLICY_LAYA
+        self._policy_name = app_data if app_data in POLICIES else POLICY_LAYA
         self._refresh_load_button()
         self._set_status(f'[*] Press Load to load {self._policy_name}')
 
+    def _cb_checkpoint_changed(self, sender=None, app_data=None, user_data=None):
+        if app_data != self._checkpoint and (self._loaded or self._loading):
+            self._unload()
+        self._checkpoint = app_data if app_data in CHECKPOINTS else CHECKPOINT_EN
+
     def _cb_load_policy(self, sender=None, app_data=None, user_data=None):
-        """Load = load the local model in a thread; Unload = stop the agent."""
+        """Load = laya.load(checkpoint) in a thread; Unload = stop the agent."""
         if self._loading:
             return
         self._policy_name = self._current_policy_name()
         if self._loaded:
             self._unload()
             return
+        self._checkpoint = self._current_checkpoint()
         self._loading = True
         self._drain_queue()
         self._thread = threading.Thread(
-            target=_load_worker,
-            args=(self._queue, self._backend(), self._model_name(),
-                  self._server_url()),
-            daemon=True,
-        )
+            target=_load_worker, args=(self._queue, self._checkpoint), daemon=True)
         self._thread.start()
         self._refresh_load_button()
-        self._set_status(f'[>] Loading {self._policy_name} ({self._model_name()})...')
+        self._set_status(f'[>] Loading {self._checkpoint}...')
 
     def _unload(self):
-        self._loaded = False
+        self._model = None
         self._loading = False
         self._state = 'READY'
         self._last_output = {}
+        self._last_fingerprint = None
+        self._previous_values = {}
+        self._pending = None
         self._drain_queue()
         self._refresh_load_button()
         self._set_status(f'[*] Press Load to load {self._policy_name}')
@@ -710,8 +733,7 @@ class Node(BaseNode):
             if len(link) < 2 or not str(link[0]).startswith(out_prefix):
                 continue
             dst_key = ':'.join(str(link[1]).split(':')[:2])
-            node = instances.get(dst_key)
-            template = getattr(node, 'get_tool_template', None)
+            template = getattr(instances.get(dst_key), 'get_tool_template', None)
             if callable(template):
                 try:
                     tool = template()
@@ -750,26 +772,17 @@ class Node(BaseNode):
         if self._state == 'RUNNING':
             self._poll_inference()
         if self._state == 'COOLDOWN':
-            cooldown = self._read_cooldown()
-            remaining = cooldown - (time.time() - self._cooldown_start)
+            remaining = self._read_cooldown() - (time.time() - self._cooldown_start)
             if remaining <= 0:
                 self._state = 'READY'
             else:
                 self._refresh_action_status(int(remaining))
-        if self._state == 'READY' and aggregated and any(
-                v != {} for v in aggregated.values()):
-            self._start_inference(aggregated)
+        if self._state == 'READY' and aggregated:
+            self._maybe_start_inference(aggregated)
         return self._result()
 
     def _result(self):
         return {'image': None, 'json': self._last_output, 'audio': None}
-
-    def _read_cooldown(self):
-        try:
-            self._cooldown_s = max(1, int(dpg_get_value(self._tag_cooldown)))
-        except (SystemError, AttributeError, TypeError, ValueError):
-            pass
-        return self._cooldown_s
 
     def _poll_loading(self):
         try:
@@ -778,77 +791,79 @@ class Node(BaseNode):
             return
         self._loading = False
         if 'error' in result:
-            self._loaded = False
+            self._model = None
             self._set_status(f"[!] Load failed: {result['error']}")
         else:
-            self._loaded = True
+            self._model = result['model']
             self._state = 'READY'
-            warning = result.get('warning')
-            self._set_status(f'[*] {self._policy_name} loaded — READY'
-                             + (f' ({warning})' if warning else ''))
+            self._last_fingerprint = None
+            self._set_status(f'[*] {self._checkpoint} loaded — READY')
         self._refresh_load_button()
 
-    def _start_inference(self, aggregated):
-        messages = build_messages(self._policy_name, aggregated, self._last_tools)
+    def _maybe_start_inference(self, aggregated):
+        state, values, problems = build_state(aggregated, self._previous_values)
+        if problems:
+            self._set_status('[!] Unreadable input: ' + '; '.join(problems))
+        if not values:
+            return
+        fingerprint = values_fingerprint(values)
+        if fingerprint == self._last_fingerprint:
+            return
+        questions, role_keys = build_questions(self._last_tools)
+        if not role_keys:
+            self._set_status('[*] READY — wire an action node (Ntfy) to get questions')
+            return
+        self._last_fingerprint = fingerprint
+        self._pending = (role_keys, values, self._checkpoint)
         self._drain_queue()
         self._state = 'RUNNING'
         self._thread = threading.Thread(
             target=_infer_worker,
-            args=(self._queue, self._backend(), self._model_name(),
-                  self._server_url(), messages),
+            args=(self._queue, self._model, state, questions),
             daemon=True,
         )
         self._thread.start()
-        self._set_status(f'[>] {self._policy_name} thinking...')
+        self._set_status(f'[>] {self._policy_name} deciding ({len(questions)} questions)...')
 
     def _poll_inference(self):
         try:
             result = self._queue.get_nowait()
         except queue.Empty:
             return
-        if 'error' in result:
-            self._set_status(f"[!] ERROR: {result['error']}")
-            self._state = 'COOLDOWN'
-            self._cooldown_start = time.time()
-            return
-        parsed = parse_response(result.get('text', ''))
-        if parsed is None:
-            preview = str(result.get('text', ''))[:200]
-            self._set_summary(f'[!] JSON parse error\n{preview}')
-            self._set_status('[!] JSON parse error — retrying')
-            self._state = 'READY'
-            return
-        parsed['agent']['policy'] = self._policy_name
-        self._last_output = parsed
-        self._set_summary(json.dumps(parsed['decision'], indent=2,
-                                     ensure_ascii=False))
+        role_keys, values, checkpoint = self._pending or ([], {}, self._checkpoint)
+        self._pending = None
+        self._previous_values = dict(values)
         self._state = 'COOLDOWN'
         self._cooldown_start = time.time()
-        self._refresh_action_status(self._read_cooldown())
+        if 'error' in result:
+            self._set_status(f"[!] predict failed: {result['error']}")
+            return
+        try:
+            output = decide(result['result'], role_keys, values,
+                            self._read_threshold(), checkpoint)
+        except (ValueError, TypeError, KeyError) as exc:
+            self._set_status(f'[!] malformed answer: {exc}')
+            self._set_summary(str(result.get('result'))[:300])
+            return
+        self._last_output = output
+        self._set_summary(format_decision(output))
+        self._refresh_action_status(self._read_cooldown(),
+                                    result.get('latency_ms'))
 
-    def _refresh_action_status(self, remaining_s):
+    def _refresh_action_status(self, remaining_s, latency_ms=None):
         actions = self._last_output.get('actions', {}) if self._last_output else {}
         if actions:
-            key, action = next(iter(actions.items()))
-            text = f"[!] {action.get('type', 'default').upper()} -> {', '.join(actions)}"
-            message = action.get('message')
-            if message:
-                text += f' : {message}'
+            first = next(iter(actions.values()))
+            text = f"[!] {first['type'].upper()} -> {', '.join(actions)}"
         else:
             text = '[~] nothing to notify'
+        if latency_ms is not None:
+            text += f' · {latency_ms} ms'
         self._set_status(f'{text} ({remaining_s} s)')
 
-    def _set_summary(self, text):
-        try:
-            dpg_set_value(self._tag_summary, text)
-        except (SystemError, AttributeError):
-            pass
-
     def _refresh_tools_text(self, tools):
-        names = []
-        for action in describe_actions(tools):
-            names.append(f"{action['tool']}[{action['role']}]"
-                         if action['role'] else action['tool'])
+        names = [f"{a['tool']}[{a['role']}]" if a['role'] else a['tool']
+                 for a in describe_actions(tools)]
         text = 'Actions: ' + (', '.join(names) if names else '(none wired)')
         if text == self._last_tools_text:
             return
@@ -879,9 +894,8 @@ class Node(BaseNode):
         self._unload()
 
     def get_setting_dict(self, node_id):
-        tag = self.tag_node_name
         try:
-            pos = dpg.get_item_pos(tag)
+            pos = dpg.get_item_pos(self.tag_node_name)
         except (SystemError, AttributeError):
             pos = [0, 0]
         d = {
@@ -889,12 +903,13 @@ class Node(BaseNode):
             'pos': pos,
             'num_inputs': self.num_inputs,
             'policy': self._policy_name,
+            'checkpoint': self._current_checkpoint(),
             'policy_loaded': self._loaded or self._loading,
             'show_json_input': self._show_json_input,
             'show_summary': self._show_summary,
         }
-        for k in (self._tag_policy, self._tag_backend, self._tag_model,
-                  self._tag_server, self._tag_cooldown):
+        for k in (self._tag_policy, self._tag_checkpoint, self._tag_threshold,
+                  self._tag_cooldown):
             try:
                 d[k] = dpg_get_value(k)
             except (SystemError, AttributeError):
@@ -902,25 +917,25 @@ class Node(BaseNode):
         return d
 
     def set_setting_dict(self, node_id, setting_dict):
-        wanted = int(setting_dict.get('num_inputs', 1))
-        wanted = min(max(wanted, 1), self._MAX_INPUTS)
+        wanted = min(max(int(setting_dict.get('num_inputs', 1)), 1), self._MAX_INPUTS)
         while self.num_inputs < wanted:
             self._cb_add_input()
-        for k in (self._tag_policy, self._tag_backend, self._tag_model,
-                  self._tag_server, self._tag_cooldown):
+        for k in (self._tag_policy, self._tag_checkpoint, self._tag_threshold,
+                  self._tag_cooldown):
             if k in setting_dict:
                 try:
                     dpg_set_value(k, setting_dict[k])
                 except (SystemError, AttributeError):
                     pass
         self._policy_name = setting_dict.get('policy', POLICY_LAYA)
-        if self._policy_name not in _PERSONAS:
+        if self._policy_name not in POLICIES:
             self._policy_name = POLICY_LAYA
+        checkpoint = setting_dict.get('checkpoint', CHECKPOINT_EN)
+        self._checkpoint = checkpoint if checkpoint in CHECKPOINTS else CHECKPOINT_EN
         self._show_json_input = bool(setting_dict.get('show_json_input', True))
         self._show_summary = bool(setting_dict.get('show_summary', True))
         self._set_show(self._tag_json_input, self._show_json_input)
         self._set_show(self._tag_summary, self._show_summary)
-        self._set_show(self._tag_server, self._backend() == BACKEND_SERVER)
         if setting_dict.get('policy_loaded'):
             self._cb_load_policy()
         self._refresh_load_button()

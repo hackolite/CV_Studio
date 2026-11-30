@@ -69,13 +69,13 @@ class TestDemoNodePeriod:
 
 
 # ----------------------------------------------------------------------
-# SystemOneAgent (local LLM persona, no rules)
+# SystemOneAgent (laya System One decision model, fake predict)
 # ----------------------------------------------------------------------
 
 def _agent():
     agent = agent_mod.Node()
     agent.tag_node_name = '2:SystemOneAgent'
-    for name in ('policy', 'cooldown', 'backend', 'model', 'server', 'summary',
+    for name in ('policy', 'checkpoint', 'threshold', 'cooldown', 'summary',
                  'status', 'load_btn', 'json_input', 'tools'):
         setattr(agent, f'_tag_{name}', f'2:SystemOneAgent:{name}')
     return agent
@@ -89,143 +89,288 @@ def _wait_for(predicate, timeout=2.0):
     assert predicate()
 
 
-class TestLayaPrompt:
-    def test_no_cloud_provider_and_no_hardcoded_thresholds(self):
+class FakeLaya:
+    """Stands in for a loaded laya agent: same ``predict(state, questions)`` contract."""
+
+    def __init__(self, role_probs=None, priority='default', severity_probs=None):
+        self.role_probs = role_probs or {}
+        self.priority = priority
+        self.severity_probs = severity_probs or {'0': 0.7, '1': 0.2, '2': 0.1, '3': 0.0}
+        self.calls = []
+
+    def predict(self, state, questions):
+        self.calls.append((state, questions))
+        answers = {}
+        for qid, q in questions.items():
+            if q['type'] == 'noul':
+                p = self.role_probs.get(qid[len(agent_mod.QID_ROLE_PREFIX):], 0.1)
+                answers[qid] = {'type': 'noul', 'noul': p, 'confidence': max(p, 1 - p),
+                                'answer_confidence': max(p, 1 - p), 'action': {}}
+            elif q['type'] == 'choice':
+                probs = {k: 0.05 for k in q['criteria']}
+                probs[self.priority] = 0.85
+                answers[qid] = {'type': 'choice', 'choice': self.priority, 'probabilities': probs,
+                                'confidence': 0.8, 'answer_confidence': 0.8, 'action': {}}
+            else:
+                score = sum(int(k) * v for k, v in self.severity_probs.items())
+                answers[qid] = {'type': 'score', 'score': round(score, 4),
+                                'legend': {str(i): c for i, c in enumerate(q['criteria'])},
+                                'probabilities': self.severity_probs,
+                                'confidence': 0.6, 'answer_confidence': 0.6, 'action': {}}
+        return {'model': 'laya-rl-agent', 'answers': answers, 'usage': {'truncated': False}}
+
+
+def _load_fake(agent, fake):
+    with patch.object(agent_mod, 'load_model', lambda checkpoint: fake):
+        agent._cb_load_policy()
+        agent._thread.join(timeout=2)
+
+
+class TestNoRulesNoLLM:
+    def test_source_has_no_rules_prompts_or_cloud(self):
         source = open(agent_mod.__file__, encoding='utf-8').read()
-        assert 'LAYA_RULES' not in source
-        assert 'node_ambiance_agent' not in source
-        assert 'api_key' not in source.lower().replace('apikey', '')
+        for forbidden in ('LAYA_RULES', 'AutoModelForCausalLM', 'chat/completions',
+                          'node_ambiance_agent', 'persona', 'api_key', 'Server URL'):
+            assert forbidden not in source, forbidden
         assert "'min':" not in source and "'max':" not in source
 
-    def test_messages_carry_sensor_data_and_action_keys(self):
-        tools = [
-            {'tool_name': 'Ntfy', 'role': 'pompiers', 'description': 'push'},
-            {'tool_name': 'Ntfy', 'role': 'police', 'description': 'push'},
-            {'tool_name': 'Text2Speech', 'description': 'speak'},
-        ]
-        data = {'input_0': {'temp1_celsius': 70.0}, 'input_1': {'noise_db': 92}}
-        messages = agent_mod.build_messages('laya', data, tools)
-        assert messages[0]['role'] == 'system'
-        assert 'laya' in messages[0]['content']
-        user = json.loads(messages[1]['content'])
-        assert user['sensor_data'] == data
-        assert [a['key'] for a in user['available_actions']] == ['pompiers', 'police', 'Text2Speech']
-        assert set(user['response_schema']['actions']) == {'pompiers', 'police', 'Text2Speech'}
-        assert 'Use ONLY these action keys: pompiers, police, Text2Speech' in user['instruction']
 
-    def test_messages_without_wired_actions_ask_for_roles(self):
-        user = json.loads(agent_mod.build_messages('laya', {'input_0': {'pm10': 85}}, [])[1]['content'])
-        assert user['available_actions'] == []
-        assert 'pompiers, police, samu, mairie' in user['instruction']
-        assert '<action_key>' in user['response_schema']['actions']
+class TestState:
+    def test_values_previous_change_and_summary(self):
+        aggregated = {
+            'input_0': {'temp1_celsius': 17, 'variable': 'temp1_celsius', 'value': 17,
+                        'base': 12, 'timestamp': 1.0},
+            'input_1': {'noise_db': 92, 'label': 'street'},
+        }
+        state, values, problems = agent_mod.build_state(aggregated, {'temp1_celsius': 12.0})
+        assert problems == []
+        assert values == {'temp1_celsius': 17.0, 'noise_db': 92.0}
+        assert state['readings']['temp1_celsius'] == {
+            'value': 17.0, 'previous': 12.0, 'change': 5.0, 'trend': 'rising'}
+        assert state['readings']['noise_db'] == {'value': 92.0}
+        assert 'temp1_celsius = 17 (previous 12, change +5)' in state['summary']
+        assert state['inputs'] is aggregated
 
-    def test_plain_prompt_without_chat_template(self):
-        tokenizer = MagicMock()
-        tokenizer.chat_template = None
-        prompt = agent_mod._messages_to_prompt(tokenizer, [
-            {'role': 'system', 'content': 'persona'}, {'role': 'user', 'content': 'data'}])
-        assert prompt.startswith('SYSTEM: persona\nUSER: data')
-        assert prompt.endswith('ASSISTANT:')
+    def test_unreadable_inputs_reported(self):
+        state, values, problems = agent_mod.build_state(
+            {'input_0': {'text': 'hello', 'timestamp': 3.0}, 'input_1': 'junk'}, {})
+        assert values == {}
+        assert problems == ['input_0: no numeric variable', 'input_1: not a JSON object']
+
+    def test_fingerprint_ignores_timestamp(self):
+        a = agent_mod.extract_values({'i': {'t': 12, 'timestamp': 1}})
+        b = agent_mod.extract_values({'i': {'t': 12, 'timestamp': 2}})
+        c = agent_mod.extract_values({'i': {'t': 13, 'timestamp': 2}})
+        assert agent_mod.values_fingerprint(a) == agent_mod.values_fingerprint(b)
+        assert agent_mod.values_fingerprint(a) != agent_mod.values_fingerprint(c)
 
 
-class TestLayaResponseParsing:
-    def test_normalises_actions_and_bool(self):
-        raw = json.dumps({
-            'agent': {'type': 'whatever', 'policy': 'laya'},
-            'description': 'fire likely',
-            'decision': {'assessment': '70 °C indoors'},
-            'actions': {
-                'pompiers': {'enabled': True, 'type': 'urgent', 'title': 'Feu', 'message': 'Départ de feu'},
-                'police': {'enabled': False, 'type': 'low', 'message': 'ignore me'},
-                'mairie': {'type': 'weird', 'message': 'odd type'},
-                'junk': 'not a dict',
-            },
-        })
-        out = agent_mod.parse_response('Sure! ```json\n' + raw + '\n``` done')
-        assert out['agent'] == {'type': 'SystemOneAgent', 'policy': 'laya'}
-        assert set(out['actions']) == {'pompiers', 'mairie'}
-        assert out['actions']['mairie']['type'] == 'default'
-        assert out['decision']['rationale'] == 'fire likely'
-        assert out['decision']['notify'] is True
-        assert out['BOOL'] is True
+class TestQuestions:
+    def test_questions_follow_wired_roles(self):
+        tools = [{'tool_name': 'Ntfy', 'role': 'Pompiers '}, {'tool_name': 'Ntfy', 'role': 'mairie'},
+                 {'tool_name': 'Ntfy', 'role': 'mairie'}, {'tool_name': 'Text2Speech'}, 'junk']
+        questions, roles = agent_mod.build_questions(tools)
+        assert roles == ['pompiers', 'mairie', 'Text2Speech']
+        assert set(questions) == {'notify_pompiers', 'notify_mairie', 'notify_Text2Speech',
+                                  'priority', 'severity'}
+        q = questions['notify_pompiers']
+        assert q['type'] == 'noul' and 'pompiers' in q['instructions']
+        assert set(q['criteria']) == {'true', 'false'}
+        assert questions['priority']['type'] == 'choice'
+        assert list(questions['priority']['criteria']) == ['low', 'default', 'high', 'urgent']
+        assert questions['severity']['type'] == 'score'
+        assert len(questions['severity']['criteria']) == 4
+        text = json.dumps(questions).lower()
+        for domain in ('temperature', 'decibel', 'pollution', 'lux', 'air quality'):
+            assert domain not in text
 
-    def test_silence(self):
-        out = agent_mod.parse_response(
-            '{"decision": {"assessment": "nominal", "notify": true}, "actions": {}}')
-        assert out['actions'] == {}
+    def test_no_wired_action_gives_no_role(self):
+        questions, roles = agent_mod.build_questions([])
+        assert roles == [] and set(questions) == {'priority', 'severity'}
+
+
+class TestDecide:
+    def _run(self, probs, threshold, priority='high'):
+        fake = FakeLaya(role_probs=probs, priority=priority)
+        questions, roles = agent_mod.build_questions(
+            [{'tool_name': 'Ntfy', 'role': r} for r in probs])
+        result = fake.predict({'summary': 'x'}, questions)
+        return agent_mod.decide(result, roles, {'temp1_celsius': 70.0}, threshold, 'laya')
+
+    def test_threshold_gates_roles(self):
+        out = self._run({'pompiers': 0.81, 'mairie': 0.49}, 0.5)
+        assert set(out['actions']) == {'pompiers'}
+        assert out['BOOL'] is True and out['decision']['notify'] is True
+        assert out['decision']['roles'] == {'pompiers': 0.81, 'mairie': 0.49}
+        assert out['actions']['pompiers']['type'] == 'high'
+        assert out['actions']['pompiers']['message'].startswith('temp1_celsius=70 | P=0.81')
+        assert out['agent'] == {'type': 'SystemOneAgent', 'policy': 'laya', 'checkpoint': 'laya'}
+
+    def test_nothing_above_threshold_sends_nothing(self):
+        out = self._run({'pompiers': 0.3, 'mairie': 0.2}, 0.5)
+        assert out['actions'] == {} and out['BOOL'] is False
         assert out['decision']['notify'] is False
-        assert out['BOOL'] is False
+        assert out['decision']['priority'] == 'high'  # still reported
 
-    def test_garbage_returns_none(self):
-        assert agent_mod.parse_response('no json here') is None
-        assert agent_mod.parse_response('[1, 2]') is None
+    def test_priority_is_choice_argmax(self):
+        out = self._run({'police': 0.9}, 0.5, priority='urgent')
+        assert out['actions']['police']['type'] == 'urgent'
+        assert out['decision']['priority_probabilities']['urgent'] == 0.85
+        assert abs(out['decision']['severity'] - 0.4) < 1e-6
+
+    def test_malformed_result_raises(self):
+        with pytest.raises(ValueError):
+            agent_mod.decide({'answers': {}}, ['pompiers'], {}, 0.5, 'laya')
+        with pytest.raises(ValueError):
+            agent_mod.decide({'answers': {'priority': {'type': 'choice', 'choice': 'weird'}}},
+                             [], {}, 0.5, 'laya')
+        with pytest.raises(ValueError):
+            agent_mod.decide('not a dict', [], {}, 0.5, 'laya')
 
 
-class TestSystemOneAgentLoadButton:
-    def test_load_runs_loader_then_toggle(self):
-        agent = _agent()
-        links = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
-        loaded = []
-
-        def fake_loader(q, backend, model, server):
-            loaded.append((backend, model, server))
-            q.put({'loaded': True})
-
-        with patch.object(agent_mod, '_load_worker', fake_loader), \
-                patch.object(agent_mod, 'dpg_get_value', side_effect=lambda t: {
-                    agent._tag_backend: agent_mod.BACKEND_LOCAL,
-                    agent._tag_model: '/models/laya', agent._tag_policy: 'laya'}.get(t, '')):
-            assert agent.update(2, links, {}, {'1:Demo': {'t': 12}}, {})['json'] == {}
-            assert agent._loaded is False and agent._load_label() == 'Load laya'
-
-            agent._cb_load_policy()
-            agent._thread.join(timeout=2)
-            assert loaded == [(agent_mod.BACKEND_LOCAL, '/models/laya', agent_mod.DEFAULT_SERVER_URL)]
-            with patch.object(agent_mod, '_infer_worker', lambda *a: None):
-                agent.update(2, links, {}, {'1:Demo': {'t': 12}}, {})
-            assert agent._loaded is True and agent._load_label() == 'Unload laya'
-
-            agent._cb_load_policy()
-            assert agent._loaded is False
-
-    def test_load_failure_reported(self):
+class TestLoad:
+    def test_missing_package_shows_install_hint(self):
         agent = _agent()
         statuses = []
         agent._set_status = statuses.append
-
-        def failing_loader(q, backend, model, server):
-            q.put({'error': 'OSError: no such model'})
-
-        with patch.object(agent_mod, '_load_worker', failing_loader):
+        with patch.dict(sys.modules, {'laya': None}):
             agent._cb_load_policy()
             agent._thread.join(timeout=2)
-            agent.update(2, [], {}, {}, {})
+        agent.update(2, [], {}, {}, {})
         assert agent._loaded is False
-        assert any('Load failed' in s and 'no such model' in s for s in statuses)
+        assert any('pip install laya' in s for s in statuses)
+        assert agent._load_label() == 'Load laya'
+
+    def test_use_tf_env_set_before_import(self):
+        with patch.dict(os.environ, {}, clear=False), \
+                patch.dict(sys.modules, {'laya': MagicMock()}):
+            os.environ.pop('USE_TF', None)
+            agent_mod._import_laya()
+            assert os.environ['USE_TF'] == '0'
+
+    def test_load_model_caches_per_checkpoint(self):
+        fake_laya = MagicMock()
+        fake_laya.load.side_effect = lambda name: ('model', name)
+        agent_mod._MODEL_CACHE.clear()
+        with patch.dict(sys.modules, {'laya': fake_laya}):
+            assert agent_mod.load_model('laya-typed-decisions') == ('model', 'laya-typed-decisions')
+            assert agent_mod.load_model('laya-typed-decisions') == ('model', 'laya-typed-decisions')
+            assert agent_mod.load_model('laya-multilingual') == ('model', 'laya-multilingual')
+        assert fake_laya.load.call_args_list == [(('laya-typed-decisions',),), (('laya-multilingual',),)]
+        agent_mod._MODEL_CACHE.clear()
+        with pytest.raises(ValueError):
+            agent_mod.load_model('gpt-4')
+
+    def test_load_failure_reported_and_button_reset(self):
+        agent = _agent()
+        statuses = []
+        agent._set_status = statuses.append
+        with patch.object(agent_mod, 'load_model', side_effect=OSError('no network')):
+            agent._cb_load_policy()
+            agent._thread.join(timeout=2)
+        agent.update(2, [], {}, {}, {})
+        assert agent._loaded is False
+        assert any('Load failed' in s and 'no network' in s for s in statuses)
+        assert agent._load_label() == 'Load laya'
+
+    def test_gating_by_load_then_unload(self):
+        agent = _agent()
+        fake = FakeLaya({'pompiers': 0.9})
+        links = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
+        assert agent.update(2, links, {}, {'1:Demo': {'t': 70}}, {})['json'] == {}
+        assert fake.calls == [] and agent._load_label() == 'Load laya'
+        _load_fake(agent, fake)
+        agent.update(2, links, {}, {'1:Demo': {'t': 70}}, {})
+        assert agent._loaded is True and agent._load_label() == 'Unload laya'
+        agent._cb_load_policy()
+        assert agent._loaded is False and agent._last_output == {}
 
     def test_loaded_state_persisted(self):
         agent = _agent()
-        with patch.object(agent_mod, '_load_worker', lambda q, *a: q.put({'loaded': True})):
-            agent._cb_load_policy()
-            agent._thread.join(timeout=2)
-            agent.update(2, [], {}, {}, {})
-            settings = agent.get_setting_dict(2)
-            assert settings['policy_loaded'] is True and settings['policy'] == 'laya'
-            fresh = _agent()
-            fresh.set_setting_dict(2, {'policy_loaded': True, 'policy': 'laya', 'num_inputs': 2})
+        _load_fake(agent, FakeLaya())
+        agent.update(2, [], {}, {}, {})
+        settings = agent.get_setting_dict(2)
+        assert settings['policy_loaded'] is True and settings['policy'] == 'laya'
+        assert settings['checkpoint'] == 'laya'
+        fresh = _agent()
+        with patch.object(agent_mod, 'load_model', lambda checkpoint: FakeLaya()):
+            fresh.set_setting_dict(2, {'policy_loaded': True, 'policy': 'laya',
+                                       'checkpoint': 'laya-multilingual', 'num_inputs': 3})
             fresh._thread.join(timeout=2)
-        assert fresh._loading is True and fresh.num_inputs == 2
+        assert fresh._loading is True and fresh.num_inputs == 3
+        assert fresh._checkpoint == 'laya-multilingual'
 
 
-class TestDescribeActions:
-    def test_keys_prefer_role(self):
-        described = agent_mod.describe_actions([
-            {'tool_name': 'Ntfy', 'role': 'Pompiers '},
-            {'tool_name': 'Buzzer'},
-            'junk',
-        ])
-        assert [(d['key'], d['tool'], d['role']) for d in described] == [
-            ('pompiers', 'Ntfy', 'pompiers'), ('Buzzer', 'Buzzer', None)]
+class TestInference:
+    def _results(self, agent, ntfy_roles, payload):
+        class Results(dict):
+            pass
+        ntfys = {}
+        for i, role in enumerate(ntfy_roles, start=10):
+            n = node_ntfy.Node()
+            n.tag_node_name = f'{i}:Ntfy'
+            n._tag_role = f'{i}:Ntfy:RoleValue'
+            n._get_widget = (lambda tag, fallback, _r=role, _t=n._tag_role:
+                             _r if tag == _t else fallback)
+            ntfys[f'{i}:Ntfy'] = n
+        results = Results()
+        results._node_instances = dict(ntfys, **{'2:SystemOneAgent': agent})
+        results._node_link_list = [['2:SystemOneAgent:JSON:Output01', f'{k}:JSON:Input01']
+                                   for k in ntfys]
+        results['1:Demo'] = payload
+        return results
+
+    def _cycle(self, agent, results):
+        links = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
+        agent.update(2, links, {}, results, {})
+        if agent._thread is not None:
+            agent._thread.join(timeout=2)
+        return agent.update(2, links, {}, results, {})['json']
+
+    def test_skips_inference_when_inputs_unchanged(self):
+        agent = _agent()
+        fake = FakeLaya({'mairie': 0.7})
+        _load_fake(agent, fake)
+        agent._read_cooldown = lambda: 0
+        out = self._cycle(agent, self._results(agent, ['mairie'], {'t': 12, 'timestamp': 1}))
+        assert out['BOOL'] is True and len(fake.calls) == 1
+        self._cycle(agent, self._results(agent, ['mairie'], {'t': 12, 'timestamp': 2}))
+        assert len(fake.calls) == 1
+        self._cycle(agent, self._results(agent, ['mairie'], {'t': 17, 'timestamp': 3}))
+        assert len(fake.calls) == 2
+        state, questions = fake.calls[1]
+        assert state['readings']['t'] == {'value': 17.0, 'previous': 12.0, 'change': 5.0,
+                                          'trend': 'rising'}
+        assert set(questions) == {'notify_mairie', 'priority', 'severity'}
+
+    def test_predict_exception_shows_status_no_crash(self):
+        agent = _agent()
+        fake = FakeLaya()
+        fake.predict = MagicMock(side_effect=RuntimeError('CUDA out of memory'))
+        statuses = []
+        agent._set_status = statuses.append
+        _load_fake(agent, fake)
+        out = self._cycle(agent, self._results(agent, ['police'], {'t': 1}))
+        assert out == {}
+        assert any('predict failed' in s and 'CUDA out of memory' in s for s in statuses)
+        assert agent._state == 'COOLDOWN'
+
+    def test_malformed_answer_shows_status(self):
+        agent = _agent()
+        fake = FakeLaya()
+        fake.predict = MagicMock(return_value={'answers': {'priority': {'type': 'choice'}}})
+        statuses = []
+        agent._set_status = statuses.append
+        _load_fake(agent, fake)
+        assert self._cycle(agent, self._results(agent, ['police'], {'t': 1})) == {}
+        assert any('malformed answer' in s for s in statuses)
+
+    def test_without_wired_action_no_predict(self):
+        agent = _agent()
+        fake = FakeLaya()
+        _load_fake(agent, fake)
+        assert self._cycle(agent, self._results(agent, [], {'t': 1})) == {}
+        assert fake.calls == []
 
 
 # ----------------------------------------------------------------------
@@ -304,16 +449,17 @@ class TestNtfyNodeSend:
 
 
 # ----------------------------------------------------------------------
-# Demo -> SystemOneAgent (fake local model) -> Ntfy
+# Demo -> SystemOneAgent (fake laya) -> Ntfy
 # ----------------------------------------------------------------------
 
 class TestChain:
-    def test_demo_to_agent_to_ntfy_with_fake_local_model(self):
+    def test_demo_to_agent_to_ntfy(self):
         demo = node_demo.Node()
         demo.tag_node_name = '1:Demo'
         demo._read_controls = lambda: (1.0, 0.0, 'temp1_celsius', 70)
 
         agent = _agent()
+        agent._read_cooldown = lambda: 1
         ntfy = node_ntfy.Node()
         ntfy.tag_node_name = '3:Ntfy'
         ntfy._tag_role = '3:Ntfy:RoleValue'
@@ -325,18 +471,7 @@ class TestChain:
         links_agent = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
         links_ntfy = [('2:SystemOneAgent:JSON:Output01', '3:Ntfy:JSON:Input01')]
         instances = {'1:Demo': demo, '2:SystemOneAgent': agent, '3:Ntfy': ntfy}
-        seen = []
-
-        def fake_infer(q, backend, model, server, messages):
-            seen.append((backend, model, messages))
-            q.put({'text': json.dumps({
-                'decision': {'assessment': 'very hot', 'rationale': 'fire', 'notify': True},
-                'actions': {'pompiers': {'enabled': True, 'type': 'urgent',
-                                         'title': 'Feu', 'message': 'Départ de feu probable'}},
-            })})
-
-        widgets = {agent._tag_backend: agent_mod.BACKEND_LOCAL, agent._tag_model: 'laya',
-                   agent._tag_cooldown: 1, agent._tag_policy: 'laya'}
+        fake = FakeLaya({'pompiers': 0.92}, priority='urgent')
 
         def step(now):
             results = Results()
@@ -347,25 +482,18 @@ class TestChain:
             results['2:SystemOneAgent'] = agent.update(2, links_agent, {}, results, {})['json']
             return ntfy.update(3, links_ntfy, {}, results, {})['json']
 
-        with patch.object(agent_mod, '_load_worker', lambda q, *a: q.put({'loaded': True})), \
-                patch.object(agent_mod, '_infer_worker', fake_infer), \
-                patch.object(agent_mod, 'dpg_get_value', side_effect=lambda t: widgets.get(t, '')), \
-                patch.object(node_ntfy, '_post_worker') as post_worker:
-            assert step(0.0) == {'enabled': False}  # not loaded: agent silent
-            agent._cb_load_policy()
+        with patch.object(node_ntfy, '_post_worker') as post_worker:
+            assert step(0.0) == {'enabled': False}   # not loaded: agent silent
+            _load_fake(agent, fake)
+            step(1.0)                                 # load acknowledged, predict started
             agent._thread.join(timeout=2)
-            step(1.0)                                # load acknowledged, inference started
-            agent._thread.join(timeout=2)
-            out = step(1.1)                          # response consumed, dispatched
-
+            out = step(1.1)                           # answers consumed, dispatched
             _wait_for(lambda: post_worker.call_count == 1)
 
-        backend, model, messages = seen[0]
-        assert (backend, model) == (agent_mod.BACKEND_LOCAL, 'laya')
-        user = json.loads(messages[1]['content'])
-        assert user['sensor_data']['input_0']['temp1_celsius'] == 70.0
-        assert [a['key'] for a in user['available_actions']] == ['pompiers']
+        state, questions = fake.calls[0]
+        assert state['readings']['temp1_celsius']['value'] == 70.0
+        assert 'notify_pompiers' in questions
         assert out['sent'] is True and out['type'] == 'urgent'
         url, headers, body, _ = post_worker.call_args[0]
         assert headers['Priority'] == 'urgent'
-        assert 'Départ de feu probable' in body.decode('utf-8')
+        assert 'temp1_celsius=70' in body.decode('utf-8') and 'P=0.92' in body.decode('utf-8')
