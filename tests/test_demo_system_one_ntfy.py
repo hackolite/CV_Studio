@@ -128,7 +128,7 @@ class FakeLaya:
 
 
 def _load_fake(agent, fake):
-    with patch.object(agent_mod, 'load_model', lambda checkpoint: fake):
+    with patch.object(agent_mod, 'load_model', lambda checkpoint, **kw: fake):
         agent._cb_load_policy()
         agent._thread.join(timeout=2)
 
@@ -356,13 +356,41 @@ class TestLoad:
         agent = _agent()
         statuses = []
         agent._set_status = statuses.append
-        with patch.dict(sys.modules, {'laya': None}):
+        with patch.dict(sys.modules, {'laya': None}), \
+                patch.object(agent_mod, '_pip_install_laya') as pip:
             agent._cb_load_policy()
             agent._thread.join(timeout=2)
         agent.update(2, [], {}, {}, {})
+        assert pip.called   # Load tries to install laya into the running interpreter
         assert agent._loaded is False
         assert any('pip install laya' in s for s in statuses)
         assert agent._load_label() == 'Load laya'
+
+    def test_auto_install_then_import_retry(self):
+        calls = []
+
+        def fake_pip(progress=None):
+            calls.append('pip')
+            sys.modules['laya'] = MagicMock()
+
+        with patch.dict(sys.modules, {'laya': None}), \
+                patch.object(agent_mod, '_pip_install_laya', fake_pip):
+            mod = agent_mod._import_laya(auto_install=True)
+        assert calls == ['pip'] and mod is not None
+
+    def test_pip_failure_is_reported_not_raised_as_crash(self):
+        proc = MagicMock(returncode=1, stderr='ERROR: No matching distribution', stdout='')
+        with patch.object(agent_mod.subprocess, 'run', return_value=proc):
+            with pytest.raises(RuntimeError, match='pip install laya failed: ERROR'):
+                agent_mod._pip_install_laya()
+
+    def test_frozen_exe_gets_rebuild_hint_and_no_pip(self):
+        with patch.object(agent_mod.sys, 'frozen', True, create=True), \
+                patch.dict(sys.modules, {'laya': None}), \
+                patch.object(agent_mod, '_pip_install_laya') as pip:
+            with pytest.raises(RuntimeError, match='not bundled in this CV_Studio executable'):
+                agent_mod._import_laya(auto_install=True)
+        assert not pip.called
 
     def test_install_hint_names_interpreter_and_missing_dependency(self):
         hint = agent_mod.install_hint(ModuleNotFoundError(name='laya'))

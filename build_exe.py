@@ -311,7 +311,7 @@ The .exe will be created in the 'dist/CV_Studio' directory.
 
 import os
 import sys
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 # Get the base directory
 block_cipher = None
@@ -356,6 +356,14 @@ hiddenimports += collect_submodules('ifaddr')
 # YOLOX distillation: the student ONNX is converted to PyTorch for training
 hiddenimports += collect_submodules('onnx2torch')
 hiddenimports += ['onnx', 'onnx.numpy_helper', 'onnx.shape_inference']
+# SystemOneAgent node: laya (System One decision model) and the HF stack it
+# loads lazily (transformers resolves model classes by name at runtime).
+for _pkg in ('laya', 'vegaml', 'transformers', 'safetensors',
+             'huggingface_hub', 'tokenizers'):
+    try:
+        hiddenimports += collect_submodules(_pkg)
+    except Exception as exc:  # optional package absent: the node shows a hint
+        print(f'[spec] {_pkg} not collected: {exc}')
 
 # Add explicit hidden imports for node modules
 hiddenimports += [
@@ -476,6 +484,12 @@ datas += collect_data_files('sklearn')
 datas += collect_data_files('streamlink')
 datas += collect_data_files('wordcloud')
 datas += collect_data_files('zeep')
+for _pkg in ('laya', 'transformers', 'tokenizers'):
+    try:
+        datas += collect_data_files(_pkg)
+        datas += copy_metadata(_pkg)
+    except Exception as exc:
+        print(f'[spec] {_pkg} data not collected: {exc}')
 
 # ONVIF WSDL files - onvif-zeep installs a top-level 'wsdl' folder in
 # site-packages that ONVIFCamera needs at runtime.

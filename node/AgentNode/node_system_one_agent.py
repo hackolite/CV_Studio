@@ -52,9 +52,11 @@ Checkpoints (combobox): ``laya`` (English, ModernBERT-large),
 """
 
 import hashlib
+import importlib
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -91,6 +93,14 @@ DEFAULT_MIN_ROLE_CONFIDENCE = 0.0
 DEFAULT_SECOND_ROLE_THRESHOLD = 1.0  # 1.0 disables the second recipient
 DEFAULT_COOLDOWN_S = 5
 INSTALL_HINT = 'laya not installed — pip install laya'
+FROZEN_HINT = ('laya is not bundled in this CV_Studio executable — rebuild it '
+               '(pip install -r requirements.txt, then python build_exe.py) '
+               'or run CV_Studio from source')
+
+
+def is_frozen():
+    """True inside a PyInstaller build (no pip, packages must be bundled)."""
+    return bool(getattr(sys, 'frozen', False))
 
 
 def install_hint(exc=None):
@@ -101,6 +111,9 @@ def install_hint(exc=None):
     the shell). A missing dependency names that module instead.
     """
     missing = getattr(exc, 'name', None)
+    if is_frozen():
+        detail = f' (missing module: {missing})' if missing else ''
+        return FROZEN_HINT + detail
     if missing and missing.split('.')[0] != 'laya':
         return f'laya dependency missing: {missing} — pip install laya (re-run to get deps)'
     return f'{INSTALL_HINT} (python: {sys.executable})'
@@ -115,17 +128,46 @@ _MODEL_CACHE_LOCK = threading.Lock()
 # laya SDK access (worker threads)
 # ----------------------------------------------------------------------
 
-def _import_laya():
-    """Import laya lazily; ``USE_TF=0`` avoids the TensorFlow import crash."""
+PIP_INSTALL_TIMEOUT_S = 900
+
+
+def _pip_install_laya(progress=None):
+    """``python -m pip install laya`` with the interpreter running the app."""
+    if progress:
+        progress(f'installing laya into {sys.executable} (pip)...')
+    cmd = [sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', 'laya']
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=PIP_INSTALL_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f'pip install laya failed: {exc}') from exc
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or '').strip().splitlines()[-1:]
+        detail = tail[0] if tail else f'exit code {proc.returncode}'
+        raise RuntimeError(f'pip install laya failed: {detail}')
+    importlib.invalidate_caches()
+
+
+def _import_laya(auto_install=False, progress=None):
+    """Import laya lazily; ``USE_TF=0`` avoids the TensorFlow import crash.
+
+    With ``auto_install`` the package (or its missing dependency) is installed
+    with pip into the running interpreter, then the import is retried once.
+    """
     os.environ.setdefault('USE_TF', '0')
     try:
-        import laya
+        return importlib.import_module('laya')
+    except ModuleNotFoundError as exc:
+        if not auto_install or is_frozen():
+            raise RuntimeError(install_hint(exc)) from exc
+    _pip_install_laya(progress)
+    try:
+        return importlib.import_module('laya')
     except ModuleNotFoundError as exc:
         raise RuntimeError(install_hint(exc)) from exc
-    return laya
 
 
-def load_model(checkpoint):
+def load_model(checkpoint, auto_install=False, progress=None):
     """``laya.load(checkpoint)`` with a module-level cache."""
     if checkpoint not in CHECKPOINTS:
         raise ValueError(f'unknown checkpoint {checkpoint!r}')
@@ -133,16 +175,21 @@ def load_model(checkpoint):
         model = _MODEL_CACHE.get(checkpoint)
     if model is not None:
         return model
-    laya = _import_laya()
+    laya = _import_laya(auto_install=auto_install, progress=progress)
+    if progress:
+        progress(f'loading {checkpoint}...')
     model = laya.load(checkpoint)
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE[checkpoint] = model
     return model
 
 
-def _load_worker(result_queue, checkpoint):
+def _load_worker(result_queue, checkpoint, auto_install=True):
+    def progress(text):
+        result_queue.put({'progress': text})
+
     try:
-        model = load_model(checkpoint)
+        model = load_model(checkpoint, auto_install=auto_install, progress=progress)
         result_queue.put({'model': model})
     except Exception as exc:  # reported in the GUI status
         result_queue.put({'error': _error_text(exc)})
@@ -958,6 +1005,9 @@ class Node(BaseNode):
         try:
             result = self._queue.get_nowait()
         except queue.Empty:
+            return
+        if 'progress' in result:
+            self._set_status(f"[>] {result['progress']}")
             return
         self._loading = False
         if 'error' in result:
