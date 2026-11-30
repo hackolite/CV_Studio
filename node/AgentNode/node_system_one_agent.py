@@ -14,7 +14,7 @@ the *Policy* combo box; the first policy is ``laya``:
 
 Layout::
 
-    Policy combo (laya)
+    Policy combo (laya) + Load button  <- the policy runs only once loaded
     Sensitivity slider (%)    <- minimum deviation that triggers a notification
     Cooldown slider (s)       <- minimum delay between two notifications
     JsonInput  (collapsible)  <- aggregated input JSON
@@ -218,6 +218,8 @@ class Node(BaseNode):
         self.num_inputs = self._NUM_INPUTS_DEFAULT
         self._opencv_setting_dict = {}
         self._policy = make_policy(POLICY_LAYA)
+        self._policy_loaded = False
+        self._tag_load_btn = None
         self._last_output = {}
         self._parent = None
         self._show_json_input = True
@@ -245,6 +247,7 @@ class Node(BaseNode):
         self._parent = parent
 
         self._tag_policy = tag + ':PolicyValue'
+        self._tag_load_btn = tag + ':LoadPolicyBtn'
         self._tag_sensitivity = tag + ':SensitivityValue'
         self._tag_cooldown = tag + ':CooldownValue'
         self._tag_json_input = tag + ':JsonInputValue'
@@ -266,6 +269,12 @@ class Node(BaseNode):
                     default_value=POLICY_LAYA,
                     width=w - 70,
                     callback=self._cb_policy_changed,
+                )
+                dpg.add_button(
+                    tag=self._tag_load_btn,
+                    label=self._load_label(),
+                    width=w,
+                    callback=self._cb_load_policy,
                 )
 
             with dpg.node_attribute(
@@ -383,8 +392,30 @@ class Node(BaseNode):
     # ------------------------------------------------------------------
 
     def _cb_policy_changed(self, sender, app_data, user_data=None):
-        self._policy = make_policy(app_data)
-        self._set_status(f'[*] READY — policy {self._policy.name}')
+        # Selecting a policy does not activate it: the user must press Load.
+        if app_data != self._policy.name:
+            self._policy_loaded = False
+            self._refresh_load_button()
+            self._set_status(f'[*] Press Load to activate {app_data}')
+
+    def _cb_load_policy(self, sender=None, app_data=None, user_data=None):
+        """Load (or reload) the selected policy with a fresh baseline."""
+        self._policy = make_policy(self._current_policy_name())
+        self._policy_loaded = True
+        self._last_output = {}
+        self._refresh_load_button()
+        self._set_status(f'[*] {self._policy.name} loaded — READY')
+
+    def _load_label(self):
+        name = self._current_policy_name()
+        return f'Reload {name}' if self._policy_loaded else f'Load {name}'
+
+    def _refresh_load_button(self):
+        try:
+            if self._tag_load_btn and dpg.does_item_exist(self._tag_load_btn):
+                dpg.configure_item(self._tag_load_btn, label=self._load_label())
+        except (SystemError, AttributeError):
+            pass
 
     def _cb_toggle_json_input(self, sender, app_data, user_data=None):
         self._show_json_input = not self._show_json_input
@@ -446,12 +477,13 @@ class Node(BaseNode):
 
     def update(self, node_id, connection_list, node_image_dict, node_result_dict,
                node_audio_dict):
-        policy_name = self._current_policy_name()
-        if self._policy.name != policy_name:
-            self._policy = make_policy(policy_name)
-
         aggregated = self._aggregate_inputs(connection_list, node_result_dict)
         self._refresh_json_input(aggregated)
+
+        if not self._policy_loaded:
+            self._set_status(
+                f'[*] Press Load to activate {self._current_policy_name()}')
+            return {'image': None, 'json': self._last_output, 'audio': None}
 
         if not aggregated:
             self._set_status('[*] READY — waiting for inputs')
@@ -502,6 +534,7 @@ class Node(BaseNode):
             'pos': pos,
             'num_inputs': self.num_inputs,
             'show_json_input': self._show_json_input,
+            'policy_loaded': self._policy_loaded,
         }
         for k in (self._tag_policy, self._tag_sensitivity, self._tag_cooldown):
             try:
@@ -529,4 +562,8 @@ class Node(BaseNode):
                     dpg_set_value(k, setting_dict[k])
                 except (SystemError, AttributeError):
                     pass
-        self._policy = make_policy(self._current_policy_name())
+        if setting_dict.get('policy_loaded', False):
+            self._cb_load_policy()
+        else:
+            self._policy_loaded = False
+            self._refresh_load_button()

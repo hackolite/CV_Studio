@@ -133,6 +133,49 @@ class TestLayaPolicy:
         assert action['type'] == 'urgent'
 
 
+class TestSystemOneAgentLoadButton:
+    def _agent(self):
+        agent = agent_mod.Node()
+        agent.tag_node_name = '2:SystemOneAgent'
+        agent._tag_sensitivity = '2:SystemOneAgent:SensitivityValue'
+        agent._tag_cooldown = '2:SystemOneAgent:CooldownValue'
+        agent._read_int = lambda tag, fallback: 0
+        agent._current_policy_name = lambda: 'laya'
+        return agent
+
+    def test_inactive_until_loaded(self):
+        agent = self._agent()
+        links = [('1:Demo:JSON:Output01', '2:SystemOneAgent:JSON:Input00')]
+        results = {'1:Demo': {'t': 12}}
+        assert agent.update(2, links, {}, results, {})['json'] == {}
+        assert agent._policy.baselines == {}
+
+        agent._cb_load_policy()
+        out = agent.update(2, links, {}, results, {})['json']
+        assert out['agent']['policy'] == 'laya'
+        assert agent._policy.baselines == {'t': 12.0}
+
+    def test_reload_resets_baseline_and_changing_policy_unloads(self):
+        agent = self._agent()
+        agent._cb_load_policy()
+        agent._policy.decide({'input_0': {'t': 12}}, 0.1, 0, now=0)
+        agent._cb_load_policy()
+        assert agent._policy.baselines == {}
+        assert agent._load_label() == 'Reload laya'
+
+        agent._cb_policy_changed(None, 'other')
+        assert agent._policy_loaded is False
+        assert agent._load_label() == 'Load laya'
+
+    def test_loaded_state_persisted(self):
+        agent = self._agent()
+        agent._cb_load_policy()
+        assert agent.get_setting_dict(2)['policy_loaded'] is True
+        fresh = self._agent()
+        fresh.set_setting_dict(2, {'policy_loaded': True})
+        assert fresh._policy_loaded is True
+
+
 class TestSystemOneAgentBuildOutput:
     def test_super_json_shape_with_and_without_action(self):
         node = agent_mod.Node()
@@ -226,6 +269,7 @@ class TestChain:
         agent._tag_cooldown = '2:SystemOneAgent:CooldownValue'
         agent._read_int = lambda tag, fallback: 0 if 'Cooldown' in tag else 10
         agent._current_policy_name = lambda: 'laya'
+        agent._cb_load_policy()
 
         ntfy = node_ntfy.Node()
         ntfy.tag_node_name = '3:Ntfy'

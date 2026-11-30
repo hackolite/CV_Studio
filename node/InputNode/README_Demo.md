@@ -24,7 +24,9 @@ Exemple de sortie (Value = 12, Randomness = 2, Period = 1) :
 ## Agent › SystemOneAgent
 
 Agent réactif (sans LLM). La combobox **Policy** sélectionne la stratégie ;
-`laya` est la première disponible. Les boutons **+ Add Input / - Remove
+`laya` est la première disponible. Le bouton **Load laya** charge la politique
+(ligne de base remise à zéro) ; tant qu'elle n'est pas chargée l'agent reste
+inactif, et un nouvel appui (**Reload**) repart d'une ligne de base vierge. Les boutons **+ Add Input / - Remove
 Input** ajoutent ou retirent des entrées JSON.
 
 La politique `laya` garde une ligne de base glissante par variable numérique
