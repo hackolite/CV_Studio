@@ -38,8 +38,20 @@ pip install laya          # tire torch, transformers, safetensors, huggingface_h
 export USE_TF=0           # évite un blocage connu quand TensorFlow est installé
 ```
 
-Le nœud positionne lui-même `USE_TF=0` avant l'import. Si le paquet est absent,
-le Status affiche `laya not installed — pip install laya` et rien ne plante.
+`laya` figure aussi dans `requirements.txt`. Le nœud positionne lui-même
+`USE_TF=0` avant l'import.
+
+- **Depuis les sources** : si `laya` manque, le bouton Load lance lui-même
+  `python -m pip install laya` avec l'interpréteur qui exécute CV_Studio
+  (progression dans le Status), puis charge le modèle. En cas d'échec de pip,
+  le Status affiche la dernière ligne d'erreur (`pip install laya failed: …`).
+- **Exécutable (`CV_Studio.exe`)** : pip n'est pas possible dans un build
+  figé. `laya` et la pile Hugging Face (`transformers`, `safetensors`,
+  `huggingface_hub`, `tokenizers`, `vegaml`) sont désormais embarqués par
+  `CV_Studio.spec` / `build_exe.py` ; un exe construit avant ce changement
+  affiche `laya is not bundled in this CV_Studio executable — rebuild it …`.
+  Il faut reconstruire l'exe (`pip install -r requirements.txt` puis
+  `python build_exe.py`). Rien ne plante.
 Les poids (`convaiinnovations/laya`) sont téléchargés depuis Hugging Face au
 premier **Load**, puis mis en cache (disque par `huggingface_hub`, mémoire au
 niveau du module : **Reload** ne recharge pas un checkpoint déjà résident).
@@ -57,7 +69,6 @@ niveau du module : **Reload** ne recharge pas un checkpoint déjà résident).
 | Second role threshold | 0–1 (défaut 1.0 = désactivé) : le deuxième rôle est aussi notifié si sa probabilité atteint cette valeur |
 | Cooldown (s)    | Intervalle minimum entre deux inférences (≥ 1 s)                      |
 | - / + Input     | Ajoute ou retire une entrée JSON (nœuds Demo ou autres capteurs)      |
-| Actions         | Rôles des nœuds Ntfy branchés en sortie, découverts automatiquement   |
 | Status          | Chargement, erreurs, latence de la dernière inférence                 |
 | JsonInput / Decision | Entrées agrégées ; `act 0.85 \| pompiers 0.70, police 0.20, mairie 0.10 -> pompiers` |
 
@@ -161,4 +172,5 @@ vide) et n'envoie une notification que lorsque son contenu change. La
 priorité envoyée est le **Type** du nœud (SystemOneAgent n'en impose pas ;
 un `type` présent dans l'action, venant d'un autre agent, serait appliqué).
 Il accepte aussi un JSON `{"BOOL": true}` d'un nœud trigger (envoi sur front
-montant avec le type et le titre du nœud).
+montant avec le type et le titre du nœud). Quand le nœud est activé, sa barre
+de titre **clignote en blanc** (au moins 3 s, comme les nœuds trigger).
