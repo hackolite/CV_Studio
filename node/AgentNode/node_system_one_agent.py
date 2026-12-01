@@ -148,6 +148,38 @@ def _pip_install_laya(progress=None):
     importlib.invalidate_caches()
 
 
+TORCHVISION_HINT = ('torchvision cannot be loaded (torch/torchvision version '
+                    'mismatch, e.g. "operator torchvision::nms does not exist")')
+
+
+def _guard_torchvision(progress=None):
+    """Neutralise a broken torchvision before laya/transformers import it.
+
+    laya only needs a text encoder; torchvision is optional for transformers.
+    When torch and torchvision do not match, ``import torchvision`` raises
+    ``RuntimeError: operator torchvision::nms does not exist``.  Masking the
+    package makes transformers see it as unavailable instead of crashing.
+    """
+    if sys.modules.get('torchvision', False) is None:
+        return False   # already masked
+    try:
+        importlib.import_module('torchvision')
+        return True
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.split('.')[0] == 'torchvision':
+            return False   # simply not installed: nothing to mask
+        broken = exc
+    except Exception as exc:  # RuntimeError, OSError, ImportError...
+        broken = exc
+    for name in [n for n in sys.modules
+                 if n == 'torchvision' or n.startswith('torchvision.')]:
+        del sys.modules[name]
+    sys.modules['torchvision'] = None
+    if progress:
+        progress(f'{TORCHVISION_HINT}: {type(broken).__name__} — continuing without it')
+    return False
+
+
 def _import_laya(auto_install=False, progress=None):
     """Import laya lazily; ``USE_TF=0`` avoids the TensorFlow import crash.
 
@@ -155,9 +187,13 @@ def _import_laya(auto_install=False, progress=None):
     with pip into the running interpreter, then the import is retried once.
     """
     os.environ.setdefault('USE_TF', '0')
+    _guard_torchvision(progress)
     try:
         return importlib.import_module('laya')
     except ModuleNotFoundError as exc:
+        if exc.name and exc.name.split('.')[0] == 'torchvision':
+            raise RuntimeError(TORCHVISION_HINT + ' — reinstall matching versions: '
+                               'pip install --upgrade torch torchvision') from exc
         if not auto_install or is_frozen():
             raise RuntimeError(install_hint(exc)) from exc
     _pip_install_laya(progress)

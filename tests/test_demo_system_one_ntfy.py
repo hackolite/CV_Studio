@@ -5,6 +5,7 @@ Ntfy action node, including the Demo -> SystemOneAgent -> Ntfy chain."""
 import json
 import os
 import random
+import importlib
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -383,6 +384,34 @@ class TestLoad:
         with patch.object(agent_mod.subprocess, 'run', return_value=proc):
             with pytest.raises(RuntimeError, match='pip install laya failed: ERROR'):
                 agent_mod._pip_install_laya()
+
+    def test_broken_torchvision_is_masked_before_laya_import(self):
+        import types
+        bad = types.ModuleType('torchvision')
+        laya_fake = MagicMock()
+        real_import = importlib.import_module
+
+        def import_module(name, *a, **kw):
+            if name == 'torchvision':
+                raise RuntimeError('operator torchvision::nms does not exist')
+            if name == 'laya':
+                return laya_fake
+            return real_import(name, *a, **kw)
+
+        messages = []
+        with patch.dict(sys.modules, {'torchvision': bad, 'torchvision.ops': bad}), \
+                patch.object(agent_mod.importlib, 'import_module', import_module):
+            mod = agent_mod._import_laya(progress=messages.append)
+            assert sys.modules['torchvision'] is None
+            assert 'torchvision.ops' not in sys.modules
+        assert mod is laya_fake
+        assert messages and 'torchvision::nms' in messages[0]
+
+    def test_working_torchvision_left_untouched(self):
+        good = MagicMock()
+        with patch.dict(sys.modules, {'torchvision': good}):
+            assert agent_mod._guard_torchvision() is True
+            assert sys.modules['torchvision'] is good
 
     def test_frozen_exe_gets_rebuild_hint_and_no_pip(self):
         with patch.object(agent_mod.sys, 'frozen', True, create=True), \

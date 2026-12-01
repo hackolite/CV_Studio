@@ -52,6 +52,13 @@ export USE_TF=0           # évite un blocage connu quand TensorFlow est install
   affiche `laya is not bundled in this CV_Studio executable — rebuild it …`.
   Il faut reconstruire l'exe (`pip install -r requirements.txt` puis
   `python build_exe.py`). Rien ne plante.
+- **`operator torchvision::nms does not exist`** : torch et torchvision ne
+  proviennent pas de la même release (ou les ops C++ de torchvision ne se
+  chargent pas dans l'exe). Laya n'a pas besoin de torchvision : le nœud le
+  détecte au Load, le masque et continue (message dans le Status). Pour
+  corriger à la racine : `pip install --upgrade torch torchvision` dans le même
+  environnement, puis reconstruire l'exe ; le workflow `build-exe.yml` vérifie
+  désormais ce couple avant de construire.
 Les poids (`convaiinnovations/laya`) sont téléchargés depuis Hugging Face au
 premier **Load**, puis mis en cache (disque par `huggingface_hub`, mémoire au
 niveau du module : **Reload** ne recharge pas un checkpoint déjà résident).
