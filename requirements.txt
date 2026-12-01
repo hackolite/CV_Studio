@@ -12,6 +12,9 @@ onnx>=1.14.0
 # torch + torchvision + onnx2torch: training of the student in the
 # YoloxDistillation node (and real backprop in OnlineTraining). Without them
 # the student still runs, it is just not trained.
+# torch and torchvision must come from the same release (pip resolves them
+# together when installed in one command); mismatched builds raise
+# "operator torchvision::nms does not exist" at import time.
 torch>=2.0.0
 torchvision>=0.15.0
 onnx2torch>=1.5.0
