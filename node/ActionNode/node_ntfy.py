@@ -231,11 +231,11 @@ class Node(BaseNode):
                 tag=tag + ':RoleAttr',
                 attribute_type=dpg.mvNode_Attr_Static,
             ):
-                dpg.add_combo(
+                dpg.add_input_text(
                     tag=self._tag_role,
                     label='Role',
-                    items=ROLE_SUGGESTIONS,
                     default_value=DEFAULT_ROLE,
+                    hint='pompiers, police, samu, mairie...',
                     width=w - 60,
                 )
 
