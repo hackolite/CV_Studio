@@ -54,6 +54,11 @@ jobs:
     - name: Check core modules
       run: python -c "import numpy, cv2, dearpygui.dearpygui, onnxruntime, sounddevice, torch, onnx2torch; print('core modules OK')"
 
+    # torch et torchvision doivent provenir de la même release : un désaccord
+    # donne "operator torchvision::nms does not exist" dans l'exe.
+    - name: Check torch / torchvision pairing
+      run: python -c "import torch, torchvision; from torchvision.ops import nms; print('torch', torch.__version__, 'torchvision', torchvision.__version__)"
+
     # 5.5️⃣ Vérifier que toutes les dépendances sont installées
     - name: Verify dependencies
       run: |

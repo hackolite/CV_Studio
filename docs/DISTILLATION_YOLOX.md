@@ -20,10 +20,15 @@ teacher, tout en gardant sa vitesse.
 
 ## 1. Utilisation
 
+> Manuel d'utilisation complet (mise en place, suivi avec le nœud Chart,
+> exploitation, diagnostic) : `docs/MANUEL_YOLOX_DISTILLATION.pdf`, généré par
+> `python tools/make_distillation_manual.py [--run WORKDIR]`.
+
 ### Dans l'application
 
 1. Menu **VisionModel → YoloxDistillation**, relier une source d'images.
-2. Choisir le **teacher** (le plus gros) et le **student** (le plus petit).
+2. Choisir le **teacher** (le plus gros) et le **student** dans le catalogue
+   (voir ci-dessous).
 3. Cocher **Distill (background)**.
 
 Le nœud affiche et sort les détections du student (image + JSON au format
@@ -39,6 +44,38 @@ val loss 0.871  AP50 0.76          mesure du student déployé (validation)
 - **Reset student** revient au modèle d'origine (les échantillons sont gardés).
 - Décocher *Distill* met la collecte et l'entraînement en pause ; la détection
   continue.
+
+### Métriques dans le JSON, et dans le nœud Chart
+
+Le JSON de sortie contient les mesures de la distillation sous
+`distillation` et, tant que **Metrics to Chart** est coché, sous
+`distillation_losses` : c'est la clé que le nœud **Chart** trace dans le
+temps. Reliez la sortie JSON à un nœud Chart ; `val_f1` s'affiche par défaut,
+les autres séries se choisissent dans sa liste.
+
+| Métrique | Signification |
+|---|---|
+| `val_f1`, `val_ap50`, `val_precision`, `val_recall`, `val_loss` | Student **déployé** face au teacher, sur la fenêtre de validation (images récentes jamais entraînées) |
+| `original_val_f1`, `original_val_ap50` | Student **d'origine**, sur les mêmes images |
+| `f1_gain` | `val_f1 − original_val_f1` : ce que la distillation a apporté jusqu'ici |
+| `candidate_val_loss`, `candidate_val_ap50` | Student issu du dernier cycle, déployé ou non |
+| `train_loss` | Perte d'entraînement en cours |
+| `disagreement` | Écart teacher / student déployé sur la dernière image montrée au teacher (0 = identiques) |
+| `version`, `rounds` | Students déployés, cycles effectués |
+| `train_samples`, `val_samples` | Échantillons collectés |
+| `detections`, `inference_ms` | Détections et durée d'inférence du student sur l'image courante |
+
+- Une valeur est `null` tant qu'elle n'a pas été mesurée (les `val_*` avant
+  la fin du premier cycle) ; le Chart laisse alors un vide plutôt qu'un zéro.
+- La fenêtre de validation avance avec les images : `val_f1` varie donc aussi
+  parce que les images changent. `f1_gain` compare les deux students sur les
+  **mêmes** images et ne dépend pas de leur difficulté.
+- Mesurer le student d'origine ajoute une évaluation par cycle (environ 3 s
+  pour 70 images sur 2 cœurs, soit 15 % d'un cycle) ; la détection n'est pas
+  ralentie.
+- **Metrics to Chart** décoché, un Chart relié au nœud compte les classes
+  détectées, comme pour `ObjectDetection` ; les mesures restent sous
+  `distillation`.
 
 Tout est conservé dans `_Distillation/<student>__from__<teacher>/`
 (`CV_Studio_data/distillation/` pour l'exécutable) : au redémarrage, le nœud
@@ -97,10 +134,13 @@ student. Teacher fourni : `yolox_s` (640).
 
 ```bash
 python -m node.DLNode.online_training.distill.cli \
-    --teacher node/DLNode/object_detection/YOLOX/model/yolox_s.onnx \
-    --student node/DLNode/object_detection/YOLOX/model/yolox_nano.onnx \
+    --teacher yolox_s --student yolox_nano_320 \
     --source camera.mp4 --workdir _Distillation/essai --rounds 30
 ```
+
+`--teacher` et `--student` acceptent un fichier ONNX, le nom d'un modèle des
+répertoires de modèles ou, pour le student, une clé du catalogue
+(`--list-students` les affiche).
 
 La vidéo est rejouée comme un flux : le début alimente le moteur, la fin
 (`--holdout`, 30 % par défaut) ne lui est jamais montrée et sert à mesurer le
@@ -449,6 +489,7 @@ entraînées.
 | `…/distill/yolox_torch.py` | student entraînable depuis l'ONNX, perte de distillation |
 | `…/distill/yolox_ops.py` | géométrie YOLOX, détections, mesure (NumPy) |
 | `…/distill/yolox_onnx.py` | teacher et student déployé (onnxruntime) |
+| `…/distill/students.py` | catalogue des students, variantes redimensionnées |
 | `…/distill/store.py` | stock d'échantillons sur disque |
 | `…/distill/cli.py` | outil en ligne de commande |
 | `…/distill/resize.py` | student à une autre taille d'entrée |
