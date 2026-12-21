@@ -51,6 +51,15 @@ def _students_dir():
     return os.path.join(_work_root(), 'students')
 
 
+def default_pair(models):
+    """``(teacher, student)`` selected in a new node: the largest model, and
+    ``yolox_nano``, which suits any image shape, when it is there."""
+    models = list(models)
+    if not models:
+        return '', ''
+    return models[-1], 'yolox_nano' if 'yolox_nano' in models else models[0]
+
+
 def format_status(status):
     """Three short lines describing what the engine is doing."""
     phase = status['phase']
