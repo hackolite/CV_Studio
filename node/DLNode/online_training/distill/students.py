@@ -6,9 +6,8 @@ A student must be a YOLOX model exported without box decoding, with the same
 classes as the teacher and an input no larger than the teacher's.  Two
 pretrained architectures small enough to be trained in the background on a
 CPU ship with the application: ``yolox_nano`` (0.9 M parameters) and
-``yolox_tiny`` (5.1 M).  Each one is offered at its native 416 x 416 input and
-at 320 x 320, which is about 40 % cheaper per image and well within the
-multi-scale range (320 to 640) the official weights were trained on.
+``yolox_tiny`` (5.1 M).  Each one is offered at its native 416 x 416 input
+and at smaller square or rectangular sizes.
 
 The YOLOX graph is fully convolutional and its exported ONNX file only fixes
 the resolution in the input and output declarations: a 320 x 320 variant is
@@ -18,13 +17,16 @@ it like any other student file.
 """
 import dataclasses
 import glob
+import logging
 import os
 import sys
 
 import numpy as np
 import onnx
+from google.protobuf.message import DecodeError
 
 from node.DLNode.online_training.distill import yolox_ops
+from node.DLNode.online_training.distill.resize import input_size
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -35,26 +37,35 @@ class StudentSpec:
 
     key: str          # identifier, stable across versions (saved in the node settings)
     base: str         # stem of the ONNX file the student is built from
-    size: int         # square input size in pixels
+    size: int         # input height in pixels
     params: str       # order of magnitude, for the interface and the docs
     description: str
+    width: int = 0    # 0 means square
 
     @property
     def native(self):
         """Is this the file as shipped (no resizing needed)?"""
-        return self.size == _NATIVE_SIZE[self.base]
+        return (self.size, self.width or self.size) == (_NATIVE_SIZE[self.base],) * 2
 
     @property
     def label(self):
-        return f"{self.key} - {self.size}px, {self.params}"
+        return f"{self.key} - {self.width or self.size}x{self.size}px, {self.params}"
 
 
 _NATIVE_SIZE = {"yolox_nano": 416, "yolox_tiny": 416}
 
 STUDENTS = (
     StudentSpec(
+        "yolox_nano_320x192", "yolox_nano", 192, "0.9M",
+        "weak CPUs, widescreen images, medium or large objects", 320,
+    ),
+    StudentSpec(
         "yolox_nano_320", "yolox_nano", 320, "0.9M",
-        "fastest: weak CPUs, large or close objects",
+        "weak CPUs, large or close objects",
+    ),
+    StudentSpec(
+        "yolox_nano_416x256", "yolox_nano", 256, "0.9M",
+        "recommended for widescreen cameras", 416,
     ),
     StudentSpec(
         "yolox_nano", "yolox_nano", 416, "0.9M",
@@ -63,6 +74,10 @@ STUDENTS = (
     StudentSpec(
         "yolox_tiny_320", "yolox_tiny", 320, "5.1M",
         "more capacity than nano, same cost per image as nano 416",
+    ),
+    StudentSpec(
+        "yolox_tiny_416x256", "yolox_tiny", 256, "5.1M",
+        "widescreen cameras when accuracy matters more than speed", 416,
     ),
     StudentSpec(
         "yolox_tiny", "yolox_tiny", 416, "5.1M",
@@ -90,8 +105,19 @@ def model_dirs():
     return [os.path.normpath(d) for d in dirs]
 
 
+def _cost(path):
+    size = os.path.getsize(path)
+    try:
+        dimensions = input_size(path)
+    except (OSError, ValueError, IndexError, DecodeError) as exc:
+        logging.getLogger(__name__).warning("Cannot read model dimensions from %s: %s", path, exc)
+        dimensions = None
+    height, width = dimensions or (640, 640)
+    return size * height * width
+
+
 def find_yolox_models():
-    """``{name: path}`` of the YOLOX ONNX files available, smallest first.
+    """``{name: path}`` of the YOLOX ONNX files available, cheapest first.
 
     Any ``yolox*.onnx`` file dropped in the model directories is listed, which
     is how a larger teacher (yolox_m, yolox_l, yolox_x) is added.
@@ -99,7 +125,7 @@ def find_yolox_models():
     paths = []
     for directory in model_dirs():
         paths.extend(glob.glob(os.path.join(directory, "yolox*.onnx")))
-    paths.sort(key=os.path.getsize)
+    paths.sort(key=lambda path: (_cost(path), os.path.basename(path)))
     models = {}
     for path in paths:
         models.setdefault(os.path.splitext(os.path.basename(path))[0], path)
@@ -113,7 +139,7 @@ def student_catalogue(models=None):
     :func:`find_yolox_models` (looked up when omitted).
     """
     models = find_yolox_models() if models is None else models
-    return {spec.key: spec for spec in STUDENTS if spec.base in models}
+    return {spec.key: spec for spec in STUDENTS if spec.base in models or spec.key in models}
 
 
 def student_choices(models=None):
@@ -205,6 +231,8 @@ def resolve_student(key, cache_dir, models=None):
         if key in models:
             return models[key]
         raise ValueError(f"unknown student {key!r}; available: {', '.join(student_choices(models))}")
+    if key in models:
+        return models[key]
     if spec.base not in models:
         raise ValueError(f"student {key!r} needs {spec.base}.onnx in {model_dirs()}")
     base_path = models[spec.base]
@@ -215,7 +243,7 @@ def resolve_student(key, cache_dir, models=None):
     path = os.path.join(cache_dir, f"{spec.key}.onnx")
     if os.path.isfile(path) and os.path.getmtime(path) >= os.path.getmtime(base_path):
         return path
-    data = resize_yolox_onnx(base_path, spec.size, spec.size)
+    data = resize_yolox_onnx(base_path, spec.size, spec.width or spec.size)
     tmp = path + ".tmp"
     with open(tmp, "wb") as fp:
         fp.write(data)

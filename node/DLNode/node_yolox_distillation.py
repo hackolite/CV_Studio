@@ -9,7 +9,6 @@ Only the student runs in the pipeline.  Collection of teacher predictions,
 training, validation and deployment of better students are done by
 ``DistillationEngine`` in its own threads; see docs/DISTILLATION_YOLOX.md.
 """
-import glob
 import math
 import os
 import sys
@@ -34,21 +33,10 @@ from src.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
 _STATUS_PERIOD = 0.5  # seconds between two refreshes of the status text
 _SETTINGS = (':Teacher', ':Student', ':Train', ':ChartMetrics', ':Score')  # saved with the graph
 
 __all__ = ['FactoryNode', 'Node', 'distillation_metrics', 'find_yolox_models', 'format_status']
-
-
-def _model_dirs():
-    dirs = [os.path.join(_HERE, 'object_detection', 'YOLOX', 'model')]
-    if getattr(sys, 'frozen', False):
-        from src.utils.paths import get_models_dir
-        dirs.append(get_models_dir('online_training'))
-    else:
-        dirs.append(os.path.join(_HERE, 'online_training', 'models'))
-    return dirs
 
 
 def _work_root():
@@ -58,32 +46,9 @@ def _work_root():
     return os.path.abspath('_Distillation')
 
 
-def _cost(path):
-    """Rough cost of running a model: amount of weights x number of pixels."""
-    size = os.path.getsize(path)
-    try:
-        from node.DLNode.online_training.distill.resize import input_size
-        height, width = input_size(path)
-    except Exception:
-        height = width = 640
-    return size * height * width
-
-
-def find_yolox_models():
-    """``{name: path}`` of the YOLOX ONNX files available, cheapest first.
-
-    Any ``yolox*.onnx`` file dropped in the model directories is listed, which
-    is how a larger teacher (yolox_m, yolox_l, yolox_x) or a student made with
-    ``distill/resize.py`` is added.
-    """
-    paths = []
-    for directory in _model_dirs():
-        paths.extend(glob.glob(os.path.join(directory, 'yolox*.onnx')))
-    paths.sort(key=lambda path: (_cost(path), os.path.basename(path)))
-    models = {}
-    for path in paths:
-        models.setdefault(os.path.splitext(os.path.basename(path))[0], path)
-    return models
+def _students_dir():
+    """Where the resized students of the catalogue are generated."""
+    return os.path.join(_work_root(), 'students')
 
 
 def default_pair(models):
@@ -195,8 +160,12 @@ class FactoryNode:
                 format=dpg.mvFormat_Float_rgb,
             )
 
-        models = list(find_yolox_models())
-        teacher, student = default_pair(models)
+        models = find_yolox_models()
+        teachers = list(models)
+        students = student_choices(models)
+        default_student = DEFAULT_STUDENT if DEFAULT_STUDENT in students else (
+            students[0] if students else ''
+        )
         with dpg.node(tag=name, parent=parent, label=node.node_label, pos=pos):
             with dpg.node_attribute(tag=tag_input, attribute_type=dpg.mvNode_Attr_Input):
                 dpg.add_text(tag=tag_input + 'Value', default_value='Image')
@@ -206,12 +175,19 @@ class FactoryNode:
 
             with dpg.node_attribute(attribute_type=dpg.mvNode_Attr_Static):
                 dpg.add_combo(
-                    models, tag=name + ':Teacher', label='teacher', width=width - 80,
-                    default_value=teacher,
+                    teachers, tag=name + ':Teacher', label='teacher', width=width - 80,
+                    default_value=teachers[-1] if teachers else '',
                 )
                 dpg.add_combo(
-                    models, tag=name + ':Student', label='student', width=width - 80,
-                    default_value=student,
+                    students, tag=name + ':Student', label='student', width=width - 80,
+                    default_value=default_student,
+                    callback=lambda sender, value: dpg_set_value(
+                        name + ':StudentInfo', describe_student(value)
+                    ),
+                )
+                dpg.add_text(
+                    tag=name + ':StudentInfo', default_value=describe_student(default_student),
+                    wrap=width - 10,
                 )
                 dpg.add_checkbox(tag=name + ':Train', label='Distill (background)',
                                  default_value=False)

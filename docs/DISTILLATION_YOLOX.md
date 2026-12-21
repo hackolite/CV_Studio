@@ -83,8 +83,8 @@ reprend avec le dernier student déployé et les échantillons déjà collectés
 
 ### Choisir le student
 
-Six students sont fournis et apparaissent dans la liste **student** du nœud,
-du moins coûteux au plus coûteux :
+Sept students sont proposés dans la liste **student** du nœud, du moins
+coûteux au plus coûteux :
 
 | Student | Entrée (L × H) | Temps CPU | Pour quoi |
 |---|---|---|---|
@@ -92,6 +92,7 @@ du moins coûteux au plus coûteux :
 | `yolox_nano_320` | 320 × 320 | 10 ms | petit student pour une image 4:3, carrée ou verticale |
 | `yolox_nano_416x256` | 416 × 256 | 10 ms | **caméra 16:9 : le choix conseillé** — même finesse que `yolox_nano`, sans calculer les bandes vides |
 | `yolox_nano` | 416 × 416 | 16 ms | modèle d'origine, pour toute forme d'image ; sélectionné par défaut |
+| `yolox_tiny_320` | 320 × 320 | — | plus de capacité que nano avec une entrée réduite |
 | `yolox_tiny_416x256` | 416 × 256 | 29 ms | caméra 16:9 quand la précision compte plus que la vitesse (réseau 5 fois plus gros) |
 | `yolox_tiny` | 416 × 416 | 46 ms | modèle d'origine, le plus précis des students |
 
@@ -120,6 +121,13 @@ python -m node.DLNode.online_training.distill.resize \
     --model node/DLNode/object_detection/YOLOX/model/yolox_nano.onnx \
     --size 512x288
 ```
+
+Les modèles utilisent des poids COCO pré-entraînés (80 classes). Si une
+variante du catalogue n'est pas fournie, elle est générée depuis le modèle de
+base à la première sélection, vérifiée avec onnxruntime et conservée dans
+`_Distillation/students/`. Le catalogue est défini dans
+`node/DLNode/online_training/distill/students.py` ; les autres fichiers
+`yolox*.onnx` restent sélectionnables par leur nom.
 
 ### Ajouter un teacher plus gros
 

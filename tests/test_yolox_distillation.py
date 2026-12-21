@@ -209,24 +209,38 @@ def test_student_catalogue_offers_small_students_built_from_the_shipped_files(tm
 
     models = students.find_yolox_models()
     catalogue = students.student_catalogue(models)
-    assert list(catalogue) == ["yolox_nano_320", "yolox_nano", "yolox_tiny_320", "yolox_tiny"]
+    assert list(catalogue) == [
+        "yolox_nano_320x192", "yolox_nano_320", "yolox_nano_416x256",
+        "yolox_nano", "yolox_tiny_320", "yolox_tiny_416x256", "yolox_tiny",
+    ]
     # The catalogue comes first, other YOLOX files stay selectable
-    assert students.student_choices(models)[:4] == list(catalogue)
+    assert students.student_choices(models)[:len(catalogue)] == list(catalogue)
     assert "yolox_s" in students.student_choices(models)
 
     cache = str(tmp_path / "students")
     for key, spec in catalogue.items():
         path = students.resolve_student(key, cache, models)
         student = YoloxOnnx(path)
-        assert (student.height, student.width, student.num_classes) == (spec.size, spec.size, 80)
-        assert spec.native == (path == models[spec.base])
-        assert spec.native or path.startswith(cache)
+        assert (student.height, student.width, student.num_classes) == (
+            spec.size, spec.width or spec.size, 80
+        )
+        if key in models:
+            assert path == models[key]
+        else:
+            assert path.startswith(cache)
 
     # Resized variants are generated once and reused
-    path = students.resolve_student("yolox_nano_320", cache, models)
+    base_models = {"yolox_nano": models["yolox_nano"]}
+    path = students.resolve_student("yolox_nano_320", cache, base_models)
     stamp = os.path.getmtime(path)
-    assert students.resolve_student("yolox_nano_320", cache, models) == path
+    assert students.resolve_student("yolox_nano_320", cache, base_models) == path
     assert os.path.getmtime(path) == stamp
+    rectangular = students.resolve_student("yolox_nano_320x192", cache, base_models)
+    assert (YoloxOnnx(rectangular).height, YoloxOnnx(rectangular).width) == (192, 320)
+    assert students.resolve_student(
+        "yolox_nano_320x192", cache,
+        {"yolox_nano_320x192": models["yolox_nano_320x192"]},
+    ) == models["yolox_nano_320x192"]
     # Plain files are accepted by their name, unknown keys are refused
     assert students.resolve_student("yolox_s", cache, models) == models["yolox_s"]
     with pytest.raises(ValueError, match="yolox_nano_320"):
@@ -477,6 +491,34 @@ def test_node_lists_models_cheapest_first_and_keeps_its_default_student():
     assert default_pair([]) == ("", "")
 
 
+def test_node_starts_engine_with_catalogue_student(monkeypatch, tmp_path):
+    from node.DLNode import node_yolox_distillation as node_module
+
+    class FakeEngine:
+        def __init__(self, teacher, student, workdir):
+            self.paths = teacher, student, workdir
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(node_module, "_work_root", lambda: str(tmp_path))
+    monkeypatch.setattr(node_module, "DistillationEngine", FakeEngine)
+    node = node_module.Node()
+    engine = node._get_engine("yolox_tiny", "yolox_nano_320x192")
+    try:
+        assert engine is not None and engine.started
+        assert engine.paths == (
+            _TINY, os.path.join(_MODELS, "yolox_nano_320x192.onnx"),
+            str(tmp_path / "yolox_nano_320x192__from__yolox_tiny"),
+        )
+    finally:
+        node._release_engine()
+
+
 @pytest.mark.parametrize(
     "name, height, width",
     [
@@ -507,3 +549,31 @@ def test_shipped_students_can_be_distilled(student, tmp_path, name, height, widt
     assert (deployed.height, deployed.width) == (height, width)
     boxes, scores, _ = engine.detect(frames[0], 0.05)
     assert len(boxes) == len(scores) and np.isfinite(boxes).all()
+
+
+def test_a_resized_catalogue_student_is_trained_and_deployed_like_any_other(student, tmp_path):
+    """The 320 px students only exist as generated files: the whole chain
+    (onnxruntime inference, onnx2torch conversion, export) must accept them."""
+    from node.DLNode.online_training.distill.yolox_onnx import YoloxOnnx
+
+    models = {"yolox_nano": _NANO}
+    path = students.resolve_student("yolox_nano_320", str(tmp_path / "students"), models)
+    config = DistillConfig(
+        device="cpu", min_train=8, min_val=2, steps_per_round=4, batch_size=2,
+        keep_easy=1.0, min_disagreement=0.0, min_gain=-10.0, ap_tolerance=10.0,
+    )
+    engine = DistillationEngine(_TINY, path, str(tmp_path / "run"), config)
+    assert (engine.height, engine.width, engine.num_classes) == (320, 320, 80)
+
+    frames = _frames(40)
+    for frame in frames:
+        engine.collect(frame)
+    record = engine.train_round()
+
+    assert record["deployed_now"] and engine.version == 1
+    exported = str(tmp_path / "student.onnx")
+    engine.export(exported)
+    deployed = YoloxOnnx(exported)
+    assert (deployed.height, deployed.width) == (320, 320)
+    boxes, scores, class_ids = deployed.detect(frames[0])
+    assert len(boxes) == len(scores) == len(class_ids)
